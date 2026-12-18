@@ -55,9 +55,7 @@ fn host(s: &str) -> Option<Ipv4Addr> {
 fn command(action: &str, when: &str, sha: &str) -> String {
     format!(
         r#"set -eu; umask 077; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; cat > app.tgz; echo '{}  app.tgz' | sha256sum -c -; tar xzf app.tgz; sh quick.sh {} {}"#,
-        sha,
-        action,
-        when
+        sha, action, when
     )
 }
 use std::{
@@ -166,7 +164,9 @@ fn pc_setup_logged(remove: bool, log: impl Fn(String)) -> io::Result<()> {
         }
         return Ok(());
     }
-    let driver = PC_PAYLOAD.ok_or_else(|| io::Error::other(NO_PAYLOAD))?.driver;
+    let driver = PC_PAYLOAD
+        .ok_or_else(|| io::Error::other(NO_PAYLOAD))?
+        .driver;
     fs::create_dir_all(root.join("bin/win64"))?;
     if !manifest.exists() {
         fs::write(&manifest, MANIFEST)?;

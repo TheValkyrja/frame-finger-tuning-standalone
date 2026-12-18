@@ -138,7 +138,9 @@ impl Fcp1Message {
 /// Encode one complete frame. The length excludes the four-byte prefix.
 pub fn encode_frame(message: &Fcp1Message) -> Result<Zeroizing<Vec<u8>>> {
     message.validate()?;
-    let mut out = Zeroizing::new(vec![0; 4]);
+    // Avoid leaving intermediate allocations containing secrets on growth.
+    let mut out = Zeroizing::new(Vec::with_capacity(4 + MAX_FRAME_LEN));
+    out.extend_from_slice(&[0; 4]);
     serde_json::to_writer(&mut *out, message)?;
     let len = out.len() - 4;
     if len > MAX_FRAME_LEN {

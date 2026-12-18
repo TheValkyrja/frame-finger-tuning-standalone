@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, astra/p0-foundation-protocol]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -14,32 +14,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  archive-preflight:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check upstream v0.6.0 compatibility on native Linux ARM64
-        run: |
-          curl -fsSL --retry 3 https://github.com/WhitefoxQAQ/frame-finger-tuning/releases/download/v0.6.0/FrameFingerTuning-0.6.0.exe -o "$RUNNER_TEMP/legacy.exe"
-          python3 - <<'PY'
-          from pathlib import Path
-          import hashlib, os, re
-          data = (Path(os.environ["RUNNER_TEMP"]) / "legacy.exe").read_bytes()
-          assert hashlib.sha256(data).hexdigest() == "f6515501f82a9deb18bd3d6b02f0372bfb533138ecaf326b0767cdeb4bfd317e"
-          for hit in re.finditer(b"\x1f\x8b\x08", data):
-              body = data[hit.start():hit.start()+671583]
-              if hashlib.sha256(body).hexdigest() == "878cac77cbdad4380349d69a373a8799d0f523e5e0b24f1d6b59aed036dca7cc":
-                  (Path(os.environ["RUNNER_TEMP"]) / "bundle.tar.gz").write_bytes(body)
-                  break
-          else:
-              raise SystemExit("missing release fixture")
-          PY
-          python3 scripts/run-tests.py --bootstrap-archive "$RUNNER_TEMP/bundle.tar.gz" test-manage-head.py test-frame-release-bootstrap.sh
-          cargo test --locked -p frame-protocol
-          cargo clippy --locked -p frame-protocol --all-targets -- -D warnings
-
   linux:
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +38,6 @@ jobs:
           cargo clippy --locked --all-targets "${packages[@]}" -- -D warnings
 
   windows:
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

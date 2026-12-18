@@ -33,7 +33,9 @@ pub fn manifest(cmd: &str) -> io::Result<()> {
 }
 // PC-only updates stage the receiver without starting a second instance.
 pub fn stage_files(root: &std::path::Path) -> io::Result<()> {
-    let binary = PC_PAYLOAD.ok_or_else(|| io::Error::other(NO_PAYLOAD))?.relay;
+    let binary = PC_PAYLOAD
+        .ok_or_else(|| io::Error::other(NO_PAYLOAD))?
+        .relay;
     let exe = root.join("FrameCurlAuto.exe");
     let path = root.join("framecurl-auto.vrmanifest");
     fs::create_dir_all(root)?;

@@ -62,9 +62,20 @@ pub struct PeerConfigV2 {
     pub paired_via: PairedVia,
 }
 
+impl Zeroize for PeerConfigV2 {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+        self.id.zeroize();
+        self.cert_der.zeroize();
+        self.hostname.zeroize();
+        self.host_cache = None;
+        self.port = 0;
+    }
+}
+
 impl Drop for PeerConfigV2 {
     fn drop(&mut self) {
-        self.key.zeroize();
+        self.zeroize();
     }
 }
 

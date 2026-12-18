@@ -32,6 +32,16 @@ fn unplugged_usb_and_legacy_migration() {
     bad.as_object_mut().unwrap().remove("host");
     assert!(read_peer(&bad).is_err());
 }
+
+#[test]
+fn usb_handoff_can_wipe_the_peer_record() {
+    use zeroize::{Zeroize, Zeroizing};
+    let mut p = Zeroizing::new(read_peer(&peer()).unwrap());
+    p.key.fill(1);
+    p.zeroize();
+    assert!(p.key == [0; 32] && p.cert_der.is_empty() && p.id.is_empty());
+    assert!(p.validate().is_err());
+}
 #[test]
 fn peer_rejects_malformed_or_public_values() {
     for (field, value) in [
