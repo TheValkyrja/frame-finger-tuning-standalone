@@ -15,7 +15,33 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
 };
-static PAYLOAD: &[u8] = include_bytes!(env!("FRAME_BUNDLE"));
+struct HeadsetBundle {
+    bytes: &'static [u8],
+    sha: &'static str,
+    release: &'static str,
+}
+#[cfg(feature = "embedded-headset-bundle")]
+const HEADSET: Option<HeadsetBundle> = Some(HeadsetBundle {
+    bytes: include_bytes!(env!("FRAME_BUNDLE")),
+    sha: env!("FRAME_SHA"),
+    release: env!("FRAME_RELEASE"),
+});
+#[cfg(not(feature = "embedded-headset-bundle"))]
+const HEADSET: Option<HeadsetBundle> = None;
+const NO_HEADSET: &str = "未内嵌 ARM64 安装包，请使用头显独立安装流程或带头显包的安装器。";
+const NO_PAYLOAD: &str = "未内嵌电脑驱动和同步程序，请使用 build-windows.ps1 构建安装器。";
+
+struct PcPayload {
+    driver: &'static [u8],
+    relay: &'static [u8],
+}
+#[cfg(feature = "embedded-pc-payload")]
+const PC_PAYLOAD: Option<PcPayload> = Some(PcPayload {
+    driver: include_bytes!(env!("FRAME_PC_DRIVER")),
+    relay: include_bytes!(env!("FRAME_AUTO")),
+});
+#[cfg(not(feature = "embedded-pc-payload"))]
+const PC_PAYLOAD: Option<PcPayload> = None;
 fn ask(s: &str) -> io::Result<String> {
     print!("{s}");
     io::stdout().flush()?;
@@ -26,10 +52,10 @@ fn ask(s: &str) -> io::Result<String> {
 fn host(s: &str) -> Option<Ipv4Addr> {
     s.parse::<Ipv4Addr>().ok().filter(|x| x.is_private())
 }
-fn command(action: &str, when: &str) -> String {
+fn command(action: &str, when: &str, sha: &str) -> String {
     format!(
         r#"set -eu; umask 077; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; cat > app.tgz; echo '{}  app.tgz' | sha256sum -c -; tar xzf app.tgz; sh quick.sh {} {}"#,
-        env!("FRAME_SHA"),
+        sha,
         action,
         when
     )
@@ -41,7 +67,6 @@ use std::{
     time::Instant,
 };
 const RELAY: &str = include_str!("send-hand.py");
-const DRIVER: &[u8] = include_bytes!(env!("FRAME_PC_DRIVER"));
 const MANIFEST: &str = r#"{"name":"framecurl_link","directory":"","alwaysActivate":true,"resourceOnly":false,"hmd_presence":[],"loadPriority":-10}"#;
 fn local() -> io::Result<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
@@ -79,6 +104,9 @@ fn pc_setup(remove: bool) -> io::Result<()> {
     pc_setup_logged(remove, |_| {})
 }
 fn pc_setup_logged(remove: bool, log: impl Fn(String)) -> io::Result<()> {
+    if !remove && PC_PAYLOAD.is_none() {
+        return Err(io::Error::other(NO_PAYLOAD));
+    }
     let tool = reg()?;
     let root = pc_dir()?.join("framecurl_link");
     let dll = root.join("bin/win64/driver_framecurl_link.dll");
@@ -138,13 +166,14 @@ fn pc_setup_logged(remove: bool, log: impl Fn(String)) -> io::Result<()> {
         }
         return Ok(());
     }
+    let driver = PC_PAYLOAD.ok_or_else(|| io::Error::other(NO_PAYLOAD))?.driver;
     fs::create_dir_all(root.join("bin/win64"))?;
     if !manifest.exists() {
         fs::write(&manifest, MANIFEST)?;
     }
-    if fs::read(&dll).ok().as_deref() != Some(DRIVER) {
+    if fs::read(&dll).ok().as_deref() != Some(driver) {
         let tmp = dll.with_extension("new");
-        fs::write(&tmp, DRIVER)?;
+        fs::write(&tmp, driver)?;
         let backup = dll.with_extension("previous");
         if dll.exists() {
             fs::rename(&dll, &backup)?
@@ -300,7 +329,8 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("--check") {
-        println!("{} bytes   SHA256 {}", PAYLOAD.len(), env!("FRAME_SHA"));
+        let bundle = HEADSET.ok_or_else(|| io::Error::other(NO_HEADSET))?;
+        println!("{} bytes   SHA256 {}", bundle.bytes.len(), bundle.sha);
         return Ok(());
     }
     if args[1] != "--cli" {
@@ -340,6 +370,9 @@ fn run() -> io::Result<()> {
         }
         _ => return Ok(()),
     };
+    if !matches!(action, "connect" | "pair" | "unpair") && HEADSET.is_none() {
+        return Err(io::Error::other(NO_HEADSET));
+    }
     if action == "install" {
         println!("安装无需唤醒手柄或收起面板。若参考姿态暂不可用，启动后将自动重试。");
     }
@@ -384,6 +417,7 @@ fn run() -> io::Result<()> {
         }
         return connect_hands(ssh, ip, user);
     }
+    let bundle = HEADSET.ok_or_else(|| io::Error::other(NO_HEADSET))?;
     let mut child = Command::new(ssh)
         .args([
             "-T",
@@ -395,10 +429,10 @@ fn run() -> io::Result<()> {
             "ForwardAgent=no",
         ])
         .arg(format!("{user}@{ip}"))
-        .arg(command(action, when))
+        .arg(command(action, when, bundle.sha))
         .stdin(Stdio::piped())
         .spawn()?;
-    let write = child.stdin.take().unwrap().write_all(PAYLOAD);
+    let write = child.stdin.take().unwrap().write_all(bundle.bytes);
     let status = child.wait()?;
     if !status.success() || write.is_err() {
         return Err(io::Error::other(
@@ -459,9 +493,15 @@ mod tests {
             assert!(host(t).is_none())
         }
     }
+    #[cfg(feature = "embedded-headset-bundle")]
     #[test]
     fn bundle() {
-        assert_eq!(&PAYLOAD[..2], &[31, 139]);
+        assert!(HEADSET.unwrap().bytes.starts_with(&[31, 139]));
         assert_eq!(env!("FRAME_SHA").len(), 64)
+    }
+    #[cfg(not(feature = "embedded-pc-payload"))]
+    #[test]
+    fn unbundled_install_fails_before_steamvr_lookup() {
+        assert_eq!(pc_setup(false).unwrap_err().to_string(), NO_PAYLOAD);
     }
 }

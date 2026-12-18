@@ -441,6 +441,7 @@ impl Connection {
         .map_err(|_| TIMEOUT)?
     }
     async fn manage(&self, op: &str, approved: bool) -> Result<serde_json::Value> {
+        let bundle = HEADSET.ok_or(NO_HEADSET)?;
         if !matches!(
             op,
             "inspect" | "query" | "install" | "disable" | "enable" | "uninstall"
@@ -452,14 +453,14 @@ impl Connection {
             MANAGER.replace('\'', "'\\''"),
             op,
             if approved { "confirmed" } else { "normal" },
-            env!("FRAME_SHA")
+            bundle.sha
         );
         let meta;
         let body = if op == "inspect" {
             use sha2::{Digest, Sha256};
             let peer = pairing::load().unwrap_or_default();
             meta = serde_json::to_vec(&serde_json::json!({
-                "release":env!("FRAME_RELEASE"),
+                "release":bundle.release,
                 "id":peer["id"].as_str().filter(|s| pairing::valid_id(s)).unwrap_or(""),
                 "port":peer["port"].as_u64(),
                 "sender":format!("{:x}",Sha256::digest(RELAY.as_bytes())),
@@ -470,7 +471,7 @@ impl Connection {
         } else if matches!(op, "query" | "disable") {
             &[][..]
         } else {
-            PAYLOAD
+            bundle.bytes
         };
         let data = self.request(cmd, body).await?;
         let info: serde_json::Value = serde_json::from_slice(&data).map_err(|_| REMOTE)?;
@@ -524,6 +525,7 @@ fn problem(code: &str) -> &'static str {
     }
 }
 fn pc_files_current(root: &std::path::Path, paths: &serde_json::Value) -> bool {
+    let Some(pc) = PC_PAYLOAD else { return false };
     let dir = root.join("framecurl_link");
     let manifest = fs::read(root.join("framecurl-auto.vrmanifest"))
         .ok()
@@ -551,9 +553,8 @@ fn pc_files_current(root: &std::path::Path, paths: &serde_json::Value) -> bool {
         && fs::read(dir.join("bin/win64/driver_framecurl_link.dll"))
             .ok()
             .as_deref()
-            == Some(super::DRIVER)
-        && fs::read(root.join("FrameCurlAuto.exe")).ok().as_deref()
-            == Some(include_bytes!(env!("FRAME_AUTO")))
+            == Some(pc.driver)
+        && fs::read(root.join("FrameCurlAuto.exe")).ok().as_deref() == Some(pc.relay)
 }
 fn pc_current(ip: Ipv4Addr) -> io::Result<bool> {
     let paths: serde_json::Value =
@@ -610,7 +611,7 @@ pub(super) fn remove_local(tx: &Sender<Event>, keep_pair: bool) -> Result<bool> 
     }
     if !rx.is_symlink()
         && rx.is_file()
-        && (owned || fs::read(&rx).ok().as_deref() == Some(include_bytes!(env!("FRAME_AUTO"))))
+        && (owned || PC_PAYLOAD.is_some_and(|pc| fs::read(&rx).ok().as_deref() == Some(pc.relay)))
     {
         for _ in 0..20 {
             if fs::remove_file(&rx).is_ok() {
@@ -634,6 +635,12 @@ pub struct Login {
     pub use_saved: bool,
 }
 pub fn run(action: &str, login: Login, tx: &Sender<Event>) -> Result<&'static str> {
+    if HEADSET.is_none() {
+        return Err(NO_HEADSET);
+    }
+    if matches!(action, "install" | "enable") && PC_PAYLOAD.is_none() {
+        return Err(NO_PAYLOAD);
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -656,9 +663,9 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
     let before = connection
         .manage(if installing { "inspect" } else { "query" }, false)
         .await?;
-    #[cfg(test)]
+    #[cfg(all(test, feature = "embedded-headset-bundle"))]
     if action == "query" {
-        let reply=connection.request("python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'".into(),PAYLOAD).await?;
+        let reply=connection.request("python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'".into(),HEADSET.ok_or(NO_HEADSET)?.bytes).await?;
         assert_eq!(
             std::str::from_utf8(&reply).unwrap().trim(),
             env!("FRAME_SHA")
@@ -902,18 +909,20 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("vrpathreg adddriver") && lines[0].contains("rc=2"));
     }
+    #[cfg(feature = "embedded-pc-payload")]
     #[test]
     fn matching_pc_requires_registration_and_exact_files() {
+        let pc = PC_PAYLOAD.unwrap();
         let root = std::env::temp_dir().join(format!("frame-pc-check-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let driver = root.join("framecurl_link");
         let dll = driver.join("bin/win64/driver_framecurl_link.dll");
         fs::create_dir_all(dll.parent().unwrap()).unwrap();
-        fs::write(&dll, super::super::DRIVER).unwrap();
+        fs::write(&dll, pc.driver).unwrap();
         fs::write(driver.join("driver.vrdrivermanifest"), MANIFEST).unwrap();
         fs::write(root.join("auto.enabled"), "1").unwrap();
         let exe = root.join("FrameCurlAuto.exe");
-        fs::write(&exe, include_bytes!(env!("FRAME_AUTO"))).unwrap();
+        fs::write(&exe, pc.relay).unwrap();
         fs::write(root.join("framecurl-auto.vrmanifest"),serde_json::json!({"applications":[{"app_key":"frame.finger.tuning.autosync","binary_path_windows":exe}]}).to_string()).unwrap();
         let reg = serde_json::json!({"external_drivers":[driver]});
         assert!(pc_files_current(&root, &reg));

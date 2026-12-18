@@ -192,10 +192,8 @@ pub fn offline(cmd: &str, root: &Path, path: &Path) -> io::Result<bool> {
         "enable" => {
             fs::write(root.join("auto.enabled"), "1\n")?;
         }
-        "disable" => {
-            if root.join("auto.enabled").try_exists()? {
-                fs::remove_file(root.join("auto.enabled"))?;
-            }
+        "disable" if root.join("auto.enabled").try_exists()? => {
+            fs::remove_file(root.join("auto.enabled"))?;
         }
         _ => {}
     }
