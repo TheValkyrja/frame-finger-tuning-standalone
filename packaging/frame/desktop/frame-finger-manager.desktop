@@ -1,0 +1,11 @@
+[Desktop Entry]
+# Frame Finger Tuning standalone manager
+Type=Application
+Name=Frame Finger Tuning - Manager
+Name[zh_CN]=Frame 指尖调校 · 管理中心
+Name[ja]=Frame 指の調整 · 管理センター
+Comment=Manage Frame Finger Tuning, pairing and PCVR sync on Steam Frame
+Comment[zh_CN]=在 Steam Frame 独立管理指尖调校、无线配对与 PCVR 同步
+Exec="__EXEC_PATH__"
+Terminal=false
+Categories=Utility;

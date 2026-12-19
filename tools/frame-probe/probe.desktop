@@ -1,0 +1,8 @@
+[Desktop Entry]
+# Frame Finger Tuning Phase 0 hardware probe
+Type=Application
+Name=Frame Probe (Phase 0)
+Name[zh_CN]=Frame 独立探针 (Phase 0)
+Exec="__EXEC_PATH__"
+Terminal=false
+Categories=Utility;

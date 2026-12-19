@@ -1,0 +1,17 @@
+[package]
+name = "framecurl-link-daemon"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "framecurl-link-daemon"
+path = "src/main.rs"
+
+[dependencies]
+frame-protocol = { path = "../frame-protocol" }
+ring = "=0.17.14"
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "ring"] }
+serde_json = "=1.0.157"
+subtle = "=2.6.1"
+zeroize = "=1.9.2"

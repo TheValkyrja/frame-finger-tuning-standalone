@@ -1,0 +1,12 @@
+[package]
+name = "frame-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone manifest during Phase 0 so it can be built directly on Steam Frame
+# without touching root Cargo.toml before PR-P0 merges.
+[workspace]
+
+[dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
