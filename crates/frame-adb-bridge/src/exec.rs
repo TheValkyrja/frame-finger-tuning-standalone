@@ -44,6 +44,7 @@ impl ProcessAdbExecutor {
     }
 
     fn base_command(&self) -> Command {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut cmd = Command::new(&self.adb_path);
         #[cfg(windows)]
         {

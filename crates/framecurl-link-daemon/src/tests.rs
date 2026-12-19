@@ -256,7 +256,8 @@ fn pause_clears_queue_emits_empty_fcs2_and_drops_inflight_frames() {
     for i in 0..4 {
         let mut f = hand(0.5);
         f[6..8].copy_from_slice(&((i + 1) as u16).to_le_bytes());
-        tx.send(PumpInput::Frame(Instant::now(), f)).unwrap();
+        tx.send(PumpInput::Frame(Instant::now(), Box::new(f)))
+            .unwrap();
         thread::sleep(Duration::from_millis(12));
     }
 
@@ -277,7 +278,8 @@ fn pause_clears_queue_emits_empty_fcs2_and_drops_inflight_frames() {
     tx.send(PumpInput::Pause).unwrap();
     // Send in-flight frames while paused; they MUST be ignored.
     for _ in 0..3 {
-        tx.send(PumpInput::Frame(Instant::now(), hand(0.9))).unwrap();
+        tx.send(PumpInput::Frame(Instant::now(), Box::new(hand(0.9))))
+            .unwrap();
     }
 
     let mut saw_empty_after_pause = false;
@@ -298,7 +300,8 @@ fn pause_clears_queue_emits_empty_fcs2_and_drops_inflight_frames() {
     for i in 10..15 {
         let mut f = hand(0.25);
         f[6..8].copy_from_slice(&(i as u16).to_le_bytes());
-        tx.send(PumpInput::Frame(Instant::now(), f)).unwrap();
+        tx.send(PumpInput::Frame(Instant::now(), Box::new(f)))
+            .unwrap();
         thread::sleep(Duration::from_millis(12));
     }
     let mut saw_resumed = false;

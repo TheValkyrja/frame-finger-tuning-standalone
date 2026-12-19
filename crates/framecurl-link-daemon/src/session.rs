@@ -226,7 +226,7 @@ pub fn run_tls_session(
                     break Err(SessionError::ProtocolViolation);
                 }
                 if matches!(
-                    tx.try_send(PumpInput::Frame(Instant::now(), fc01_buf)),
+                    tx.try_send(PumpInput::Frame(Instant::now(), Box::new(fc01_buf))),
                     Err(mpsc::TrySendError::Disconnected(_))
                 ) {
                     break Err(SessionError::Io);
