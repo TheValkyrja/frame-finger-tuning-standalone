@@ -5,6 +5,27 @@ use std::{
     time::{Duration, Instant},
 };
 const VR: &str = "/opt/steamvr/bin/linuxarm64/vrpathreg";
+pub(super) fn exchange(a: &Path, b: &Path) -> Result<()> {
+    use std::ffi::CString;
+    let a = CString::new(a.as_os_str().as_bytes()).map_err(|_| err("path"))?;
+    let b = CString::new(b.as_os_str().as_bytes()).map_err(|_| err("path"))?;
+    // SAFETY: both absolute, NUL-terminated paths remain live for the syscall.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 pub struct Linux {
     root: PathBuf,
 }

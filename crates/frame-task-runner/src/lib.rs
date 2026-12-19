@@ -7,7 +7,7 @@ pub mod linux;
 mod ops;
 mod settings;
 use bundle::*;
-pub use bundle::{Keys, RELEASE_KEYS};
+pub use bundle::{unpack, verify, Keys, Stage, RELEASE_KEYS};
 use frame_protocol::{manifest::BundleManifest, task::*};
 use fsops::*;
 pub use ops::SystemOps;

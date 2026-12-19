@@ -28,7 +28,7 @@ pub trait SystemOps {
             .as_millis() as u64
     }
     fn checkpoint(&self, _phase: TaskPhase) {}
-    fn wait_ready(&self, root: &Path, since: u64, uninstall: bool) -> Result<()> {
+    fn wait_ready(&self, root: &Path, since: u64, expect_panel: bool) -> Result<()> {
         let state = root.join(STATE);
         let fresh = |name: &str, age: u64| {
             let p = state.join(name);
@@ -39,12 +39,14 @@ pub trait SystemOps {
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .is_some_and(|t| {
                         let ms = t.as_millis() as u64;
-                        ms >= since && (ms..=ms.saturating_add(age)).contains(&self.now_unix_ms())
+                        // A whole-second filesystem timestamp may round down.
+                        ms >= since.saturating_sub(1000)
+                            && (ms..=ms.saturating_add(age)).contains(&self.now_unix_ms())
                     })
         };
         for _ in 0..40 {
             if self.systemctl_is_active(STEAM)? {
-                if uninstall {
+                if !expect_panel {
                     return Ok(());
                 }
                 if !self.running_panel_pids()?.is_empty()

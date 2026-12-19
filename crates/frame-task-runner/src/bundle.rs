@@ -81,6 +81,7 @@ fn collect(root: &Path, dir: &Path, out: &mut BTreeSet<String>) -> Result<()> {
     }
     Ok(())
 }
+/// Revalidate a materialized generation using the same rules as unpacking.
 pub fn verify(dir: &Path, keys: Keys) -> Result<(String, BundleManifest)> {
     let mut files = BTreeSet::new();
     collect(dir, dir, &mut files)?;
@@ -120,12 +121,20 @@ pub fn verify(dir: &Path, keys: Keys) -> Result<(String, BundleManifest)> {
     }
     Ok((hash(&bytes), m))
 }
-pub struct Stage(pub PathBuf);
+/// Owns a freshly unpacked tree. Dropping the guard removes the tree.
+pub struct Stage(pub(crate) PathBuf);
+impl Stage {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+/// Verify and extract into a new directory under a trusted parent.
+/// Keep the returned guard alive while consuming its files.
 pub fn unpack(path: &Path, temp: PathBuf, keys: Keys) -> Result<(Stage, String, BundleManifest)> {
     let file = File::open(path)?;
     let meta = file.metadata()?;

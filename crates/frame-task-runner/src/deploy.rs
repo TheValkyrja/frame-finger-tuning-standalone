@@ -171,7 +171,11 @@ impl<S: SystemOps> Runner<S> {
         {
             let saved = b.join(p.strip_prefix(&self.home).map_err(|_| err("path"))?);
             if saved.try_exists()? {
-                copy(&saved, &p)?;
+                if p == self.manager.join("current") {
+                    self.replace_current(t, &saved, None)?;
+                } else {
+                    copy(&saved, &p)?;
+                }
             } else {
                 remove(&p)?;
             }
@@ -184,7 +188,42 @@ impl<S: SystemOps> Runner<S> {
             self.ops.vrpathreg_find_driver(DRIVER)? == registered,
             "restore",
         )?;
-        self.ops.wait_ready(&self.root, since, !registered)
+        self.ops
+            .wait_ready(&self.root, since, registered && !self.disabled())
+    }
+    // Build an exact tree outside current, including on restore. On Linux the
+    // service entry point must remain reachable across a crash during upgrade.
+    fn replace_current(
+        &self,
+        t: &TaskRecord,
+        source: &Path,
+        manifest: Option<&Path>,
+    ) -> Result<()> {
+        let staged = self.backup(t).join("next-current");
+        let current = self.manager.join("current");
+        remove(&staged)?;
+        copy(source, &staged)?;
+        if let Some(m) = manifest {
+            copy(m, &staged.join(MANIFEST))?;
+        }
+        safe(&current)?;
+        if current.try_exists()? {
+            require(current.is_dir(), "current")?;
+            #[cfg(target_os = "linux")]
+            linux::exchange(&staged, &current)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                // Non-Linux hosts exercise the journal with mock system calls.
+                let old = self.backup(t).join("old-current");
+                remove(&old)?;
+                fs::rename(&current, &old)?;
+                fs::rename(&staged, &current)?;
+            }
+        } else {
+            fs::rename(&staged, &current)?;
+        }
+        sync(&self.manager)?;
+        sync(&self.backup(t))
     }
     pub(super) fn switch(&self, t: &TaskRecord, m: &BundleManifest) -> Result<()> {
         let src = self.gen(&t.source_bundle_id);
@@ -249,14 +288,13 @@ impl<S: SystemOps> Runner<S> {
             &json!({"current":m.driver_release_id,"previous":selected}),
         )?;
         let current = self.manager.join("current");
-        copy(&src.join("manager"), &current)?;
-        copy(&src.join(MANIFEST), &current.join(MANIFEST))?;
+        self.replace_current(t, &src.join("manager"), Some(&src.join(MANIFEST)))?;
         let launch = self.root.join(LAUNCH);
         write(&launch,format!("#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\nexec python3 -B releases/{}/launch-frame-release.py\n",m.driver_release_id).as_bytes())?;
         mode(&launch, 0o755)?;
         save(
             &self.root.join(DASH),
-            &json!({"source":"builtin","applications":[{"app_key":"frame.finger.correction.release","launch_type":"binary","binary_path_linux_arm":launch,"is_dashboard_overlay":true,"strings":{"en_us":{"name":"Frame Finger Tuning"}}}]}),
+            &json!({"source":"builtin","applications":[{"app_key":"frame.finger.correction.release","launch_type":"binary","binary_path_linux_arm":launch,"is_dashboard_overlay":true,"strings":{"en_us":{"name":"Frame Finger Tuning"},"zh_cn":{"name":"Frame 指尖调校"}}}]}),
         )?;
         for n in UNITS {
             copy(&current.join("systemd").join(n), &self.unit(n))?;
@@ -367,8 +405,9 @@ impl<S: SystemOps> Runner<S> {
             }
         }
         if restart {
+            let expect_panel = !removed && !self.disabled();
             self.ops
-                .wait_ready(&self.root, t.created_unix_ms, removed)?;
+                .wait_ready(&self.root, t.created_unix_ms, expect_panel)?;
         }
         Ok(())
     }

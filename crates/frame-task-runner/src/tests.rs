@@ -17,6 +17,7 @@ struct Mock {
     stream: Cell<bool>,
     crash: Cell<Option<TaskPhase>>,
     fail: Cell<u8>,
+    panel_expected: Cell<Option<bool>>,
 }
 impl SystemOps for Mock {
     fn checkpoint(&self, p: TaskPhase) {
@@ -80,12 +81,129 @@ impl SystemOps for Mock {
     fn validate_desktop_file(&self, p: &Path) -> Result<()> {
         require(!fs::read_to_string(p)?.contains("__EXEC_PATH__"), "desktop")
     }
-    fn wait_ready(&self, _: &Path, _: u64, _: bool) -> Result<()> {
+    fn wait_ready(&self, _: &Path, _: u64, expect_panel: bool) -> Result<()> {
+        self.panel_expected.set(Some(expect_panel));
         let n = self.fail.get();
         self.fail.set(n.saturating_sub(1));
         require(n == 0, "verify")
     }
 }
+// Exercise the default readiness loop with a fixed clock and no real sleeps.
+struct Readiness {
+    active: bool,
+    panel: bool,
+    now: u64,
+}
+impl SystemOps for Readiness {
+    fn systemctl_is_active(&self, unit: &str) -> Result<bool> {
+        assert_eq!(unit, STEAM);
+        Ok(self.active)
+    }
+    fn running_panel_pids(&self) -> Result<Vec<u32>> {
+        Ok(if self.panel { vec![42] } else { vec![] })
+    }
+    fn now_unix_ms(&self) -> u64 {
+        self.now
+    }
+    fn sleep(&self, _: std::time::Duration) {}
+    fn systemctl_start(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    fn systemctl_restart(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    fn systemctl_enable(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    fn systemctl_disable(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    fn systemctl_daemon_reload(&self) -> Result<()> {
+        unreachable!()
+    }
+    fn vrpathreg_add_driver(&self, _: &Path) -> Result<()> {
+        unreachable!()
+    }
+    fn vrpathreg_remove_driver(&self, _: &Path) -> Result<()> {
+        unreachable!()
+    }
+    fn vrpathreg_find_driver(&self, _: &str) -> Result<bool> {
+        unreachable!()
+    }
+    fn dashboard_register(&self, _: &Path, _: &Path) -> Result<()> {
+        unreachable!()
+    }
+    fn dashboard_unregister(&self, _: &Path, _: &Path) -> Result<()> {
+        unreachable!()
+    }
+    fn dashboard_enable(&self, _: &Path, _: &Path) -> Result<()> {
+        unreachable!()
+    }
+    fn is_steam_link_streaming(&self) -> Result<bool> {
+        unreachable!()
+    }
+    fn terminate_panel(&self, _: u32) -> Result<()> {
+        unreachable!()
+    }
+    fn capture_reference_poses(&self, _: &Path, _: &Path) -> Result<()> {
+        unreachable!()
+    }
+    fn validate_desktop_file(&self, _: &Path) -> Result<()> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn default_readiness_checks_steam_only_when_disabled_and_both_files_when_enabled() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let f = Test::new();
+    let root = &f.r.root;
+    let state = root.join(STATE);
+    let stamp = 1_700_000_000_000;
+    let since = stamp + 1000;
+    let mut ops = Readiness {
+        active: false,
+        panel: false,
+        now: since,
+    };
+    assert!(ops.wait_ready(root, since, false).is_err());
+    ops.active = true;
+    ops.wait_ready(root, since, false).unwrap();
+    assert!(ops.wait_ready(root, since, true).is_err());
+    ops.panel = true;
+    assert!(ops.wait_ready(root, since, true).is_err());
+
+    // Only test-directory file metadata is needed for heartbeat freshness.
+    fs::create_dir_all(&state).unwrap();
+    let set_time = |path: &Path| {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(stamp))
+            .unwrap()
+    };
+    let fixture = state.join("empty-fixture");
+    File::create_new(&fixture).unwrap();
+    set_time(&fixture);
+    fs::rename(fixture, state.join("ui-heartbeat.txt")).unwrap();
+    assert!(ops.wait_ready(root, since, true).is_err());
+    let status = state.join("curl-status.txt");
+    write(&status, b"linked=false refs_ready=true").unwrap();
+    set_time(&status);
+    assert!(ops.wait_ready(root, since, true).is_err());
+    write(&status, b"linked=true refs_ready=true").unwrap();
+    set_time(&status);
+    ops.wait_ready(root, since, true).unwrap();
+    ops.panel = false;
+    assert!(ops.wait_ready(root, since, true).is_err());
+    ops.panel = true;
+    ops.now = since + 1;
+    assert!(ops.wait_ready(root, since + 1, true).is_err());
+    ops.now = stamp + 3001;
+    assert!(ops.wait_ready(root, since, true).is_err());
+}
+
 type Entries = Vec<(String, Vec<u8>, u8)>;
 struct Test {
     r: Runner<Mock>,
@@ -138,6 +256,11 @@ impl Test {
         let rid = canonical_driver_release_id(&payload).unwrap();
         files.insert("driver/payload.json".into(), payload);
         files.insert("driver/install.sh".into(), b"outer only".to_vec());
+        if v == 1 {
+            files.insert("manager/legacy/old-tool".into(), vec![1]);
+        } else {
+            files.insert("manager/new-tool".into(), vec![v]);
+        }
         for n in ["frame-app", "frame-task-runner", "frame-tuning-relay"] {
             files.insert(format!("manager/{n}"), vec![v]);
         }
@@ -217,6 +340,15 @@ impl Test {
         self.r.execute(a, Options::default()).map(drop)
     }
     fn check(&self, v: u8) {
+        let current = self.r.manager.join("current");
+        assert_eq!(current.join("legacy/old-tool").is_file(), v == 1);
+        assert_eq!(current.join("legacy").exists(), v == 1);
+        assert_eq!(current.join("new-tool").is_file(), v != 1);
+        let dashboard: Value = read(&self.r.root.join("dashboard.vrmanifest")).unwrap();
+        assert_eq!(
+            dashboard["applications"][0]["strings"]["zh_cn"]["name"],
+            "Frame 指尖调校"
+        );
         assert!(!self.r.active().exists());
         assert!(!self
             .r
@@ -338,12 +470,21 @@ fn offline_lifecycle() {
     write(&state.join("language.txt"), b"zh").unwrap();
     f.run(Disable).unwrap();
     assert!(f.r.disabled());
+    assert_eq!(f.r.ops.panel_expected.get(), Some(false));
+    f.install(2, false).unwrap();
+    assert_eq!(f.r.ops.panel_expected.get(), Some(false));
+    f.r.ops.fail.set(1);
+    assert!(f.run(Enable).is_err());
+    assert!(f.r.disabled() && !f.r.active().exists());
+    assert_eq!(f.r.ops.panel_expected.get(), Some(false));
     f.run(Enable).unwrap();
     assert!(!f.r.disabled());
+    assert_eq!(f.r.ops.panel_expected.get(), Some(true));
     remove(&f.r.root.join(LIB)).unwrap();
     f.run(Repair).unwrap();
-    f.check(1);
+    f.check(2);
     f.run(Uninstall).unwrap();
+    assert_eq!(f.r.ops.panel_expected.get(), Some(false));
     assert!(!f.r.ops.registered.get());
     assert!(state.join("language.txt").exists());
     assert!(!f.r.manager.join("current").exists());
@@ -482,6 +623,7 @@ fn migration() {
                     }
             );
         }
+        assert_eq!(r.ops.panel_expected.get(), Some(false));
         assert!(r.disabled() && fs::read(state.join("curl-mode.txt")).unwrap() == b"0\n");
         assert!(state.join("reference-pending").exists());
     }
