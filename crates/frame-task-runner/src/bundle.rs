@@ -110,11 +110,7 @@ pub fn verify(dir: &Path, keys: Keys) -> Result<(String, BundleManifest)> {
         "driver_id",
     )?;
     let inner: BTreeMap<String, String> = serde_json::from_slice(&payload)?;
-    require(
-        inner.len() == DRIVER_FILES.len()
-            && files.iter().filter(|n| n.starts_with("driver/")).count() == inner.len() + 1,
-        "payload",
-    )?;
+    require(inner.len() == DRIVER_FILES.len(), "payload")?;
     for n in DRIVER_FILES {
         let entry = m
             .files
@@ -141,10 +137,16 @@ pub fn unpack(path: &Path, temp: PathBuf, keys: Keys) -> Result<(Stage, String, 
     let mut archive = tar::Archive::new(decoder.take(MAX_TOTAL_BYTES + 1024 * 1024));
     let mut seen = BTreeSet::new();
     let mut total = 0;
+    let mut metadata = 0;
     for item in archive.entries()?.raw(true) {
         let mut entry = item?;
         let ty = entry.header().entry_type();
         require(ty.is_file() || ty.is_dir(), "type")?;
+        // tar::Header truncates a name at NUL. Reject hidden suffixes.
+        let field = &entry.header().as_bytes()[..100];
+        if let Some(start) = field.iter().position(|&x| x == 0) {
+            require(field[start..].iter().all(|&x| x == 0), "path")?;
+        }
         let raw = entry.path_bytes();
         let name = std::str::from_utf8(&raw).map_err(|_| err("utf8"))?;
         let name = if ty.is_dir() {
@@ -171,9 +173,24 @@ pub fn unpack(path: &Path, temp: PathBuf, keys: Keys) -> Result<(Stage, String, 
             require(size == 64, "signature")?
         }
         fs::create_dir_all(parent(&p)?)?;
+        let is_metadata = matches!(name, MANIFEST | SIG);
         let mut f = File::create_new(p)?;
         require(std::io::copy(&mut entry, &mut f)? == size, "short")?;
+        #[cfg(unix)]
         f.sync_all()?;
+        drop(f);
+        if is_metadata {
+            metadata += 1;
+            // The packager writes these first. Reject bad signatures immediately.
+            // Offline validation repeats the check against the materialized tree.
+            if metadata == 2 {
+                signed(
+                    &limited(&stage.0.join(MANIFEST), MAX_FILE_BYTES)?,
+                    &limited(&stage.0.join(SIG), 64)?,
+                    keys,
+                )?;
+            }
+        }
     }
     let mut tail = archive.into_inner();
     let mut buf = [0; 8192];

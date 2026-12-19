@@ -159,6 +159,7 @@ impl<S: SystemOps> Runner<S> {
         save(&self.history(&t.task_id), t)?;
         remove(&self.active())?;
         let _ = remove(&self.backup(t));
+        let _ = remove(&self.manager.join(format!(".stage-{}", t.task_id)));
         if t.action == TaskAction::Uninstall && t.status == TaskStatus::Succeeded {
             remove(&self.manager.join("current"))?;
         }
@@ -177,6 +178,24 @@ impl<S: SystemOps> Runner<S> {
                         .as_ref()
                         .is_some_and(|s| s.current == id || s.previous.as_deref() == Some(&id))
                 {
+                    // Retire only an authenticated, no-longer-selected driver payload.
+                    if let Ok(m) = self.checked_generation(&id) {
+                        if self.selected().as_deref() != Some(&m.driver_release_id) {
+                            let release = self.root.join("releases").join(&m.driver_release_id);
+                            for n in DRIVER_FILES.into_iter().chain(["payload.json"]) {
+                                let p = release.join(n);
+                                safe(&p)?;
+                                if p.is_file()
+                                    && m.files
+                                        .get(&format!("driver/{n}"))
+                                        .is_some_and(|f| digest(&p).is_ok_and(|h| h == f.sha256))
+                                {
+                                    remove(&p)?;
+                                }
+                            }
+                            let _ = fs::remove_dir(release);
+                        }
+                    }
                     remove(&e.path())?;
                 }
             }

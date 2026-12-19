@@ -62,6 +62,7 @@ pub fn write(p: &Path, data: &[u8]) -> Result<()> {
     let tmp = dir.join(format!(".tmp-{}", unique()?));
     let mut f = File::create_new(&tmp)?;
     f.write_all(data)?;
+    #[cfg(unix)]
     f.sync_all()?;
     drop(f);
     fs::rename(tmp, p)?;
@@ -98,6 +99,7 @@ pub fn copy(src: &Path, dst: &Path) -> Result<()> {
         let mut out = File::create_new(&tmp)?;
         std::io::copy(&mut File::open(src)?, &mut out)?;
         out.set_permissions(src.metadata()?.permissions())?;
+        #[cfg(unix)]
         out.sync_all()?;
         drop(out);
         fs::rename(tmp, dst)?;

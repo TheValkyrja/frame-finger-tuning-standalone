@@ -137,6 +137,7 @@ impl Test {
         let payload = serde_json::to_vec(&inner).unwrap();
         let rid = canonical_driver_release_id(&payload).unwrap();
         files.insert("driver/payload.json".into(), payload);
+        files.insert("driver/install.sh".into(), b"outer only".to_vec());
         for n in ["frame-app", "frame-task-runner", "frame-tuning-relay"] {
             files.insert(format!("manager/{n}"), vec![v]);
         }
@@ -217,6 +218,13 @@ impl Test {
     }
     fn check(&self, v: u8) {
         assert!(!self.r.active().exists());
+        assert!(!self
+            .r
+            .root
+            .join("releases")
+            .join(self.r.selected().unwrap())
+            .join("install.sh")
+            .exists());
         assert!(self.r.ops.registered.get());
         for p in [LIB, "manager/current/frame-app"] {
             assert!(fs::read(self.r.root.join(p)).unwrap() == [v]);
@@ -237,10 +245,16 @@ fn signed_rotation_and_tampering() {
         assert!(unpack(&p, dir.clone(), RELEASE_KEYS).is_err());
         drop(unpack(&p, dir.clone(), f.r.keys).unwrap());
     }
-    for i in 0..7 {
+    for i in 0..8 {
         let mut e = f.entries(1, 0);
         match i {
             0 => e[0].1.push(b' '),
+            6 => {
+                let mut m = BundleManifest::from_json_bytes(&e[0].1).unwrap();
+                m.key_id = "unknown".into();
+                e[0].1 = serde_json::to_vec(&m).unwrap();
+                e[1].1 = f.keys[0].sign(&e[0].1).as_ref().to_vec();
+            }
             1 => e[2].1[0] ^= 1,
             2 => {
                 e[1].1.pop();
@@ -400,6 +414,32 @@ fn stream_and_lock() {
     l.try_lock().unwrap();
     assert_eq!(f.run(Disable).unwrap_err().to_string(), "busy");
 }
+#[test]
+fn corrupted_offline_generation_is_not_executed() {
+    let f = Test::new();
+    f.install(1, false).unwrap();
+    let id = f.r.generations().unwrap().unwrap().current;
+    write(
+        &f.r.gen(&id).join("driver/frame-release-dashboard"),
+        b"changed",
+    )
+    .unwrap();
+    assert_eq!(f.run(Repair).unwrap_err().to_string(), "digest");
+    assert!(f.r.ops.registered.get());
+    assert!(!f.r.active().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_in_home_is_rejected_before_mutation() {
+    let f = Test::new();
+    let outside = f.r.home.join("other");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, f.r.home.join(".local")).unwrap();
+    assert!(f.install(1, false).is_err());
+    assert!(fs::read_dir(outside).unwrap().next().is_none());
+}
+
 #[test]
 fn migration() {
     for legacy in [true, false] {

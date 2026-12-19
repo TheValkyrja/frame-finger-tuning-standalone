@@ -138,10 +138,15 @@ impl<S: SystemOps> Runner<S> {
         Ok(())
     }
     pub(super) fn restore(&self, t: &TaskRecord) -> Result<()> {
-        self.checked_generation(&t.source_bundle_id)?;
         let b = self.backup(t);
         safe(&b)?;
         let rid: String = read(&b.join("release.json"))?;
+        require(
+            self.checked_generation(&t.source_bundle_id)?
+                .driver_release_id
+                == rid,
+            "backup",
+        )?;
         require(valid(&rid, 64), "backup")?;
         let helper = self.gen(&t.source_bundle_id).join(HELPER);
         self.stop_panel()?;
@@ -173,16 +178,13 @@ impl<S: SystemOps> Runner<S> {
         }
         let registered = b.join("registered").exists();
         self.register(&helper, registered)?;
+        let since = self.ops.now_unix_ms();
         self.ops.systemctl_restart(STEAM)?;
         require(
             self.ops.vrpathreg_find_driver(DRIVER)? == registered,
             "restore",
         )?;
-        self.ops.wait_ready(
-            &self.root,
-            self.ops.now_unix_ms().saturating_sub(65000),
-            !registered,
-        )
+        self.ops.wait_ready(&self.root, since, !registered)
     }
     pub(super) fn switch(&self, t: &TaskRecord, m: &BundleManifest) -> Result<()> {
         let src = self.gen(&t.source_bundle_id);
@@ -213,7 +215,8 @@ impl<S: SystemOps> Runner<S> {
             for n in [LIB, DESCRIPTOR, "selection.json", DASH, LAUNCH, GEN] {
                 remove(&self.root.join(n))?;
             }
-            remove(&self.release(m))?;
+            // Signed payload cleanup happens only after the journal commits.
+            // Leave unrelated user files in releases/ alone.
             return Ok(());
         }
         let old = self.generations()?;
@@ -230,7 +233,11 @@ impl<S: SystemOps> Runner<S> {
             self.downgrade_profile(&driver)?;
         }
         let release = self.release(m);
-        copy(&driver, &release)?;
+        // Only the legacy payload belongs in releases/<rid>. The signed outer
+        // package also contains installer scripts and artwork.
+        for name in DRIVER_FILES.into_iter().chain(["payload.json"]) {
+            copy(&driver.join(name), &release.join(name))?;
+        }
         copy(&driver.join(SO), &self.root.join(LIB))?;
         save(
             &self.root.join(DESCRIPTOR),
@@ -261,6 +268,8 @@ impl<S: SystemOps> Runner<S> {
             let template = fs::read_to_string(current.join("desktop").join(name))?;
             let path = self.desktop(name);
             let exec = exe.to_str().ok_or_else(|| err("path"))?;
+            #[cfg(windows)]
+            let exec = exec.replace('\\', "/");
             require(!exec.contains(['\n', '\r', '"', '`', '$', '\\']), "path")?;
             write(
                 &path,
@@ -344,6 +353,9 @@ impl<S: SystemOps> Runner<S> {
             )?;
             for (n, e) in &m.files {
                 let path = if let Some(rel) = n.strip_prefix("driver/") {
+                    if rel != "payload.json" && !DRIVER_FILES.contains(&rel) {
+                        continue;
+                    }
                     self.release(m).join(rel)
                 } else {
                     self.manager
