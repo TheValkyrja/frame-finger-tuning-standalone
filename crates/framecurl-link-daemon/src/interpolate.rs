@@ -20,7 +20,7 @@ pub const STALE: Duration = Duration::from_millis(75);
 
 #[derive(Debug, Clone)]
 pub enum PumpInput {
-    Frame(Instant, Packet),
+    Frame(Instant, Box<Packet>),
     Pause,
     Resume,
 }
@@ -262,7 +262,7 @@ pub fn pump(
                 Ok(PumpInput::Frame(ts, packet)) => {
                     if !paused {
                         direct = packet[6] != 0 || packet[7] != 0;
-                        q.push(ts, packet);
+                        q.push(ts, *packet);
                         reads += 1;
                     }
                 }
