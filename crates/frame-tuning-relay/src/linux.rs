@@ -210,11 +210,26 @@ fn ipc(mut sock: UnixStream, r: &Arc<Relay>) -> Result<()> {
             break;
         }
     }
-    let response = Request::decode_line(&buf[..n])
-        .map(|req| r.request(req))
-        .unwrap_or_else(|_| Response::Error {
+    let response = match Request::decode_line(&buf[..n]) {
+        Ok(Request::Status) => r.request(Request::Status),
+        Ok(req) => {
+            // A slow peer transaction may finish after the caller's deadline.
+            // Bound both the socket lifetime and the number of in-flight jobs.
+            static JOBS: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+            let jobs = JOBS.get_or_init(Arc::default);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let relay = r.clone();
+            service::worker(jobs, move || {
+                if Instant::now() < deadline {
+                    let _ = tx.send(relay.request(req));
+                }
+            });
+            rx.recv_timeout(remaining()?).map_err(|_| invalid())?
+        }
+        Err(_) => Response::Error {
             code: "invalid_request".into(),
-        });
+        },
+    };
     sock.set_write_timeout(Some(remaining()?))?;
     sock.write_all(&response.encode_line().map_err(|_| invalid())?)
 }

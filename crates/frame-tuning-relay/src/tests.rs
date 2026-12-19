@@ -165,7 +165,7 @@ fn wireless_without_link() {
         Response::Ok
     ));
     t.join().unwrap().unwrap();
-    assert!(!status(&r).pairing_open);
+    wait(|| !status(&r).pairing_open);
     assert_eq!(
         Store::open(&home.0).unwrap().peers().unwrap()[0].pc_name,
         "Test PC"
