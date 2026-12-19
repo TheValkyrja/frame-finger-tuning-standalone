@@ -911,6 +911,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "frame-app"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "frame-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "frame-finger-auto"
 version = "0.6.0"
 dependencies = [
