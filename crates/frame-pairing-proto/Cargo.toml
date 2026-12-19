@@ -1,0 +1,12 @@
+[package]
+name = "frame-pairing-proto"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+frame-protocol = { path = "../frame-protocol" }
+ring = "=0.17.14"
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "ring"] }
+subtle = "=2.6.1"
+zeroize = "=1.9.2"

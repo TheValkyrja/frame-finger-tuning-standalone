@@ -916,6 +916,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "frame-pairing-proto"
+version = "0.1.0"
+dependencies = [
+ "frame-protocol",
+ "ring",
+ "rustls",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "frame-protocol"
 version = "0.1.0"
 dependencies = [
