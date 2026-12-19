@@ -92,7 +92,7 @@ pub fn apply_theme_and_fonts(ctx: &egui::Context) {
     v.faint_bg_color = PANEL;
     v.extreme_bg_color = BG;
     v.selection.bg_fill = Color32::from_rgb(20, 102, 95);
-    v.selection.stroke = Stroke::new(1.5, GREEN);
+    v.selection.stroke = Stroke::new(1.5_f32, GREEN);
     for w in [
         &mut v.widgets.inactive,
         &mut v.widgets.hovered,
@@ -103,8 +103,8 @@ pub fn apply_theme_and_fonts(ctx: &egui::Context) {
         w.expansion = 0.0;
     }
     v.widgets.inactive.bg_stroke = Stroke::NONE;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(105, 147, 163));
-    v.widgets.active.bg_stroke = Stroke::new(1.0, GREEN);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(105, 147, 163));
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, GREEN);
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(10.0, 10.0);
@@ -116,7 +116,7 @@ pub fn apply_theme_and_fonts(ctx: &egui::Context) {
 fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(PANEL)
-        .stroke(Stroke::new(1.0, EDGE))
+        .stroke(Stroke::new(1.0_f32, EDGE))
         .corner_radius(14.0)
         .inner_margin(16)
         .show(ui, |u| {
@@ -159,7 +159,7 @@ fn health_color(health: LocalHealth) -> Color32 {
 pub struct ManagerApp {
     backend: Arc<dyn Backend>,
     tab: Tab,
-    snapshot: Option<AppSnapshot>,
+    snapshot: Option<Arc<AppSnapshot>>,
     poll_rx: Option<Receiver<UiEvent>>,
     action_rx: Option<Receiver<UiEvent>>,
     next_poll: Instant,
@@ -255,7 +255,7 @@ impl ManagerApp {
                 if snap.relay.as_ref().is_none_or(|r| !r.pairing_open) {
                     self.pairing_port = None;
                 }
-                self.snapshot = Some(*snap);
+                self.snapshot = Some(Arc::from(*snap));
                 self.poll_rx = None;
             }
         }

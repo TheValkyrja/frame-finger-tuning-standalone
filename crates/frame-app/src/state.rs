@@ -84,7 +84,7 @@ impl CurlRuntimeStatus {
 }
 
 /// JSON output returned by `frame-task-runner status`.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 pub struct RunnerStatus {
     #[serde(default)]
     pub installed: bool,

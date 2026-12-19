@@ -12,7 +12,6 @@ use std::{
     time::Duration,
 };
 
-#[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub runner_reachable: bool,
     pub runner: RunnerStatus,
