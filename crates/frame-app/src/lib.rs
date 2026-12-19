@@ -3,6 +3,7 @@
 
 pub mod backend;
 pub mod state;
+#[cfg(windows)]
 pub mod ui;
 
 #[cfg(test)]
