@@ -20,7 +20,7 @@ pub const STALE: Duration = Duration::from_millis(75);
 
 #[derive(Debug, Clone)]
 pub enum PumpInput {
-    Frame(Instant, Box<Packet>),
+    Frame(Instant, Packet),
     Pause,
     Resume,
 }
@@ -261,7 +261,6 @@ pub fn pump(
             match rx.try_recv() {
                 Ok(PumpInput::Frame(ts, packet)) => {
                     if !paused {
-                        let packet = *packet;
                         direct = packet[6] != 0 || packet[7] != 0;
                         q.push(ts, packet);
                         reads += 1;
@@ -271,10 +270,17 @@ pub fn pump(
                     paused = true;
                     q.clear();
                     just_paused = true;
+                    if let Ok(mut guard) = stats_out.lock() {
+                        guard.paused_ack = true;
+                        guard.hands_mask = 0;
+                    }
                 }
                 Ok(PumpInput::Resume) => {
                     paused = false;
                     q.clear();
+                    if let Ok(mut guard) = stats_out.lock() {
+                        guard.paused_ack = false;
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
