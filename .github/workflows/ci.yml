@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: C++ and Python regression tests
+        run: python3 scripts/run-tests.py
+      - name: Skeleton tests
+        run: |
+          rustc --edition 2021 --test src/curl/lib.rs -o "$RUNNER_TEMP/curl-tests"
+          "$RUNNER_TEMP/curl-tests"
+      - name: Portable and Linux crates
+        run: |
+          packages=()
+          for manifest in crates/*/Cargo.toml; do
+            name=$(basename "$(dirname "$manifest")")
+            case "$name" in
+              frame-pc-cleanup|framecurl-link-daemon|frame-pc-driver) continue ;;
+            esac
+            packages+=(-p "$name")
+          done
+          cargo test --locked "${packages[@]}"
+          cargo clippy --locked --all-targets "${packages[@]}" -- -D warnings
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skeleton and PC driver tests
+        shell: bash
+        run: |
+          rustc --edition 2021 --test src/curl/lib.rs -o curl-tests.exe
+          ./curl-tests.exe
+          rustc --edition 2021 --test src/curl/pc.rs -o pc-tests.exe
+          ./pc-tests.exe
+      - name: Windows and portable packages without embedded artifacts
+        shell: bash
+        run: |
+          unset FRAME_BUNDLE FRAME_SHA FRAME_RELEASE FRAME_PC_DRIVER FRAME_AUTO
+          packages=(-p frame-finger-auto)
+          for manifest in crates/*/Cargo.toml; do
+            name=$(basename "$(dirname "$manifest")")
+            if [[ "$name" != frame-tuning-relay ]]; then
+              packages+=(-p "$name")
+            fi
+          done
+          cargo test --locked "${packages[@]}"
+          cargo clippy --locked --all-targets "${packages[@]}" -- -D warnings
+      - name: Standalone Windows build
+        run: .\scripts\build-windows.ps1
+      - name: Legacy archive embedding and --check smoke test
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'legacy'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          Set-Content (Join-Path $fixture 'payload.json') '{}' -NoNewline -Encoding ascii
+          $archive = Join-Path $fixture 'fixture.tar.gz'
+          tar.exe -czf $archive -C $fixture payload.json
+          if ($LASTEXITCODE) { throw 'Cannot build archive fixture' }
+          .\scripts\build-windows.ps1 -HeadsetPackage $archive

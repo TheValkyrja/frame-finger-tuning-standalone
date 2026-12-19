@@ -41,6 +41,7 @@ pub struct Cache {
     state: State,
 }
 fn files_match(root: &Path) -> bool {
+    let Some(pc) = PC_PAYLOAD else { return false };
     let [driver, relay, manifest, auto] = paths(root);
     let app = fs::read(auto)
         .ok()
@@ -48,8 +49,8 @@ fn files_match(root: &Path) -> bool {
         .unwrap_or_default();
     let app = &app["applications"][0];
     fs::read_to_string(manifest).is_ok_and(|m| m.trim() == MANIFEST)
-        && fs::read(driver).ok().as_deref() == Some(DRIVER)
-        && fs::read(&relay).ok().as_deref() == Some(include_bytes!(env!("FRAME_AUTO")))
+        && fs::read(driver).ok().as_deref() == Some(pc.driver)
+        && fs::read(&relay).ok().as_deref() == Some(pc.relay)
         && app["app_key"] == "frame.finger.tuning.autosync"
         && app["binary_path_windows"]
             .as_str()
@@ -108,6 +109,9 @@ const ERROR: &str = "电脑驱动更新失败。请退出游戏并检查 SteamVR
 const SYNC: &str = "电脑自动同步注册失败，请检查 SteamVR 配置及文件权限。";
 const NO_PC: &str = "未能读取 SteamVR 安装路径或配置，请确认电脑已安装并初始化 SteamVR。";
 pub fn run(remove: bool, tx: &Sender<Event>) -> Result<&'static str, &'static str> {
+    if !remove && PC_PAYLOAD.is_none() {
+        return Err(NO_PAYLOAD);
+    }
     let root = pc_dir().map_err(|_| NO_PC)?;
     reg().map_err(|_| NO_PC)?;
     let live = pc_config::running().map_err(|_| NO_PC)?;

@@ -18,7 +18,6 @@ struct Apps {
     set: unsafe extern "system" fn(S, bool) -> E,
     get: unsafe extern "system" fn(S) -> bool,
 }
-const BINARY: &[u8] = include_bytes!(env!("FRAME_AUTO"));
 const KEY: &std::ffi::CStr = c"frame.finger.tuning.autosync";
 fn fail(s: &str, code: i32) -> io::Error {
     io::Error::other(format!("{s} (SteamVR {code})"))
@@ -34,14 +33,17 @@ pub fn manifest(cmd: &str) -> io::Result<()> {
 }
 // PC-only updates stage the receiver without starting a second instance.
 pub fn stage_files(root: &std::path::Path) -> io::Result<()> {
+    let binary = PC_PAYLOAD
+        .ok_or_else(|| io::Error::other(NO_PAYLOAD))?
+        .relay;
     let exe = root.join("FrameCurlAuto.exe");
     let path = root.join("framecurl-auto.vrmanifest");
-    fs::create_dir_all(&root)?;
-    if fs::read(&exe).ok().as_deref() != Some(BINARY) {
+    fs::create_dir_all(root)?;
+    if fs::read(&exe).ok().as_deref() != Some(binary) {
         if exe.exists() {
             fs::rename(&exe, root.join("FrameCurlAuto.previous"))?
         }
-        if let Err(err) = fs::write(&exe, BINARY) {
+        if let Err(err) = fs::write(&exe, binary) {
             let _ = fs::rename(root.join("FrameCurlAuto.previous"), &exe);
             return Err(err);
         }
@@ -170,6 +172,9 @@ fn pair_id() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 pub fn setup_script(unpair: bool) -> io::Result<String> {
+    if !unpair && PC_PAYLOAD.is_none() {
+        return Err(io::Error::other(NO_PAYLOAD));
+    }
     let id = pair_id()?;
     let src = include_str!("pair-head.py");
     if unpair {
@@ -180,6 +185,9 @@ pub fn setup_script(unpair: bool) -> io::Result<String> {
     Ok(format!("{src}\ninstall('{id}',{a},{b})\n"))
 }
 pub fn accept(ip: Ipv4Addr, data: &[u8]) -> io::Result<()> {
+    if PC_PAYLOAD.is_none() {
+        return Err(io::Error::other(NO_PAYLOAD));
+    }
     let mut v: serde_json::Value = serde_json::from_slice(data)
         .map_err(|_| io::Error::other("未收到有效配对响应，请检查头显服务。"))?;
     v["host"] = ip.to_string().into();
