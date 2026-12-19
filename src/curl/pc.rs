@@ -2,6 +2,7 @@
 mod controller;
 #[allow(dead_code)]
 mod filter;
+mod pc_job;
 use filter::{valid, Bone, Hand};
 use std::{
     ffi::{c_char, c_void, CStr},
@@ -10,7 +11,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
-        Mutex, OnceLock,
+        Mutex,
     },
     time::Instant,
 };
@@ -70,12 +71,37 @@ fn dir() -> PathBuf {
 }
 fn report(s: &str) {
     let root = dir();
-    let tmp = root.join("status.tmp");
+    if !root.is_absolute() || fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let tmp = root.join(format!("status-{}.tmp", std::process::id()));
+    let state = match s.split_whitespace().next() {
+        Some("ready") => 1,
+        Some("unsupported-api") => 3,
+        Some("unsupported-layout") => 4,
+        Some("restore_failed") => 6,
+        _ => 0,
+    };
+    let s = format!(
+        "{s} state={state} restore_ok={} daemon={}",
+        state != 6,
+        pc_job::status()
+    );
+    let s = if s.contains("submitted=") {
+        s
+    } else {
+        format!(
+            "{s} received=0 synced=0 submitted={:?}",
+            COUNT.each_ref().map(|v| v.load(Relaxed))
+        )
+    };
     if fs::write(&tmp, format!("pid={} {s}\n", std::process::id())).is_ok() {
         let _ = fs::rename(tmp, root.join("status.txt"));
     }
 }
-static PREV: OnceLock<Update> = OnceLock::new();
+// Retain a forwarding target for callbacks already in flight. It is replaceable on re-init.
+static PREV: AtomicUsize = AtomicUsize::new(0);
+static RESTORE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static API: AtomicUsize = AtomicUsize::new(0);
 static PROPS: AtomicUsize = AtomicUsize::new(0);
 static IDS: [AtomicU32; 2] = [const { AtomicU32::new(64) }; 2];
@@ -90,6 +116,8 @@ struct Source {
 static POSE: [Mutex<Option<Source>>; 2] = [const { Mutex::new(None) }; 2];
 struct Stream {
     socket: UdpSocket,
+    token: pc_job::Token,
+    _worker: Option<pc_job::Worker>,
     last: Instant,
     packets: u64,
     mode: u8,
@@ -98,11 +126,13 @@ struct Stream {
 }
 static STREAM: Mutex<Option<Stream>> = Mutex::new(None);
 unsafe extern "C" fn pose(this: P, h: u64, range: i32, bones: *const Bone, n: u32) -> i32 {
-    let Some(&original) = PREV.get() else {
+    let prev = PREV.load(Acquire);
+    if prev == 0 {
         return 1;
-    };
+    }
+    let original = std::mem::transmute::<usize, Update>(prev);
     let pass = || original(this, h, range, bones, n);
-    if range != 1 || n != 31 || bones.is_null() || !bones.is_aligned() {
+    if API.load(Acquire) == 0 || range != 1 || n != 31 || bones.is_null() || !bones.is_aligned() {
         return pass();
     }
     SEEN.fetch_add(1, Relaxed);
@@ -164,25 +194,26 @@ unsafe fn connect(api: &Input005, attach: bool) -> bool {
         {
             return false;
         }
-        if PREV
-            .set(std::mem::transmute::<usize, Update>(saved))
-            .is_err()
-        {
-            return false;
-        }
         ours
     } else {
         if saved != ours {
             return false;
         }
-        let Some(&f) = PREV.get() else { return false };
-        f as usize
+        let f = PREV.load(Acquire);
+        if f == 0 {
+            return false;
+        }
+        f
     };
     let mut old = 0;
     if VirtualProtect(slot, 8, 4, &mut old) == 0 {
         return false;
     }
+    let previous = if attach { PREV.swap(saved, AcqRel) } else { 0 };
     let ok = field.compare_exchange(saved, next, AcqRel, Acquire).is_ok();
+    if !ok && attach {
+        PREV.store(previous, Release);
+    }
     let mut unused = 0;
     if VirtualProtect(slot, 8, old, &mut unused) == 0 {
         if ok {
@@ -191,9 +222,20 @@ unsafe fn connect(api: &Input005, attach: bool) -> bool {
         VirtualProtect(slot, 8, old, &mut unused);
         return false;
     }
-    ok
+    ok && field.load(Acquire) == next
 }
 unsafe extern "C" fn init(_: P, ctx: P) -> i32 {
+    if RESTORE_FAILED.load(Acquire) {
+        report("restore_failed");
+        return 0;
+    }
+    if API.load(Acquire) != 0 {
+        return 0;
+    }
+    let Some(token) = pc_job::Token::new() else {
+        report("random-error");
+        return 0;
+    };
     if ctx.is_null() {
         report("missing-context");
         return 0;
@@ -233,6 +275,8 @@ unsafe extern "C" fn init(_: P, ctx: P) -> i32 {
     if let Ok(mut stream) = STREAM.lock() {
         *stream = Some(Stream {
             socket,
+            _worker: pc_job::Worker::start(addr.port(), &token),
+            token,
             last: Instant::now(),
             packets: 0,
             mode: 0,
@@ -240,56 +284,13 @@ unsafe extern "C" fn init(_: P, ctx: P) -> i32 {
             previous: COUNT.each_ref().map(|v| v.load(Relaxed)),
         });
     }
-    let _ = fs::write(dir().join("port.txt"), addr.port().to_string());
     report("ready");
     0
 }
 unsafe extern "C" fn frame(_: P) {
     let Ok(mut s) = STREAM.try_lock() else { return };
     let Some(s) = s.as_mut() else { return };
-    let mut buf = [0u8; 1993];
-    let mut newest = None;
-    for _ in 0..16 {
-        let Ok((n, addr)) = s.socket.recv_from(&mut buf) else {
-            break;
-        };
-        if !addr.ip().is_loopback()
-            || n != 1992
-            || &buf[..4] != b"FC01"
-            || buf[4] > 14
-            || buf[4] & 3 == 3
-            || buf[5] > 3
-        {
-            continue;
-        }
-        s.packets += 1;
-        newest = Some(buf);
-    }
-    // A slow render frame may drain several packets. Only publish the newest
-    // one and validate bones before taking the short per-hand lock.
-    if let Some(buf) = newest {
-        s.flags = buf[5];
-        s.mode = buf[4];
-        for (i, p) in POSE.iter().enumerate() {
-            let bones = buf
-                .as_ptr()
-                .add(8 + i * 992)
-                .cast::<Hand>()
-                .read_unaligned();
-            let next = if s.mode != 0 && s.flags & (1 << i) != 0 && valid(&bones) {
-                Some(Source {
-                    when: Instant::now(),
-                    mode: s.mode,
-                    bones,
-                })
-            } else {
-                None
-            };
-            if let Ok(mut lock) = p.try_lock() {
-                *lock = next;
-            }
-        }
-    }
+    drain(s);
     if s.last.elapsed().as_millis() < 350 {
         return;
     }
@@ -323,19 +324,18 @@ unsafe extern "C" fn frame(_: P) {
     report(&format!("ready devices={ids:?} active={active:?} received={received} synced={synced} packets={} mode={} hands={} seen={} id={} submitted={counts:?}",s.packets,s.mode,s.flags,SEEN.load(Relaxed),LAST_ID.load(Relaxed)));
 }
 unsafe extern "C" fn cleanup(_: P) {
-    PROPS.store(0, Release);
-    for v in &IDS {
-        v.store(64, Release);
-    }
     let api = API.swap(0, AcqRel) as *const Input005;
-    if !api.is_null() {
-        let _ = connect(&*api, false);
+    PROPS.store(0, Release);
+    let mut stream = STREAM.lock().unwrap_or_else(|e| e.into_inner());
+    drop(stream.take());
+    if let Some(api) = api.as_ref() {
+        detach(api);
     }
-    if let Ok(mut s) = STREAM.lock() {
-        *s = None;
-    }
-    let _ = fs::remove_file(dir().join("port.txt"));
-    report("stopped");
+    report(if RESTORE_FAILED.load(Acquire) {
+        "restore_failed"
+    } else {
+        "stopped"
+    });
 }
 extern "C" fn block(_: P) -> bool {
     false
@@ -370,5 +370,131 @@ pub unsafe extern "C" fn HmdDriverFactory(name: S, err: *mut i32) -> P {
         ptr::addr_of!(INSTANCE) as P
     } else {
         ptr::null_mut()
+    }
+}
+unsafe fn detach(api: &Input005) {
+    for (i, p) in POSE.iter().enumerate() {
+        IDS[i].store(64, Release);
+        *p.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if !connect(api, false) {
+        RESTORE_FAILED.store(true, Release);
+    }
+}
+// Fixed-length verification, independent of the first differing byte.
+fn payload<'a>(packet: &'a [u8], ip: std::net::IpAddr, token: &pc_job::Token) -> Option<&'a [u8]> {
+    if !ip.is_loopback() || packet.len() != 2012 || &packet[..4] != b"FCS2" {
+        return None;
+    }
+    let mut diff = 0;
+    for (a, b) in packet[4..20].iter().zip(&token.0) {
+        diff |= std::hint::black_box(a ^ b);
+    }
+    let p = &packet[20..];
+    (diff == 0 && &p[..4] == b"FC01" && p[4] <= 14 && p[4] & 3 != 3 && p[5] <= 3).then_some(p)
+}
+fn drain(s: &mut Stream) {
+    let mut buf = [0; 2013];
+    for _ in 0..16 {
+        let (n, addr) = match s.socket.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(e) if e.raw_os_error() == Some(10040) => continue,
+            Err(_) => break,
+        };
+        let Some(data) = payload(&buf[..n], addr.ip(), &s.token) else {
+            continue;
+        };
+        s.packets += 1;
+        s.mode = data[4];
+        s.flags = data[5];
+        for (i, pose) in POSE.iter().enumerate() {
+            // FC01 contains two packed little-endian Hands, validated above for length.
+            let next = if s.mode != 0 && s.flags & (1 << i) != 0 {
+                let bones = unsafe {
+                    data.as_ptr()
+                        .add(8 + i * 992)
+                        .cast::<Hand>()
+                        .read_unaligned()
+                };
+                valid(&bones).then(|| Source {
+                    when: Instant::now(),
+                    mode: s.mode,
+                    bones,
+                })
+            } else {
+                None
+            };
+            // pose() releases this bounded copy lock before calling OpenVR.
+            *pose.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        }
+    }
+}
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn authenticated_drain_and_failed_restore() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut s = Stream {
+            socket,
+            token: pc_job::Token::new().unwrap(),
+            _worker: None,
+            last: Instant::now(),
+            packets: 0,
+            mode: 0,
+            flags: 0,
+            previous: [0; 2],
+        };
+        let mut msg = [0; 2012];
+        msg[..4].copy_from_slice(b"FCS2");
+        msg[4..20].copy_from_slice(&s.token.0);
+        msg[20..24].copy_from_slice(b"FC01");
+        msg[24] = 13;
+        msg[25] = 3;
+        for bone in msg[28..].chunks_exact_mut(32) {
+            bone[16..20].copy_from_slice(&1f32.to_le_bytes())
+        }
+        assert!(payload(&msg, "192.0.2.1".parse().unwrap(), &s.token).is_none());
+        assert!(payload(&msg[1..], addr.ip(), &s.token).is_none());
+        let active = || POSE[0].lock().unwrap().is_some();
+        tx.send_to(&msg, addr).unwrap();
+        drain(&mut s);
+        assert!(active());
+        for i in [0, 4, 20, 24, 25] {
+            let mut bad = msg;
+            bad[i] ^= if i >= 24 { 128 } else { 1 };
+            tx.send_to(&bad, addr).unwrap();
+        }
+        drain(&mut s);
+        assert_eq!(s.packets, 1);
+        assert!(active());
+        for i in [24, 25] {
+            let mut clear = msg;
+            clear[i] = 0;
+            tx.send_to(&msg, addr).unwrap();
+            tx.send_to(&clear, addr).unwrap();
+            drain(&mut s);
+            assert!(!active());
+        }
+        tx.send_to(&msg, addr).unwrap();
+        drain(&mut s);
+        assert!(active());
+        IDS[0].store(3, Release);
+        let fake = Input005 {
+            boolean: 0,
+            update_bool: 0,
+            scalar: 0,
+            update_scalar: 0,
+            haptic: 0,
+            create_skeleton: 0,
+            update_skeleton: AtomicUsize::new(7),
+        };
+        unsafe { detach(&fake) };
+        assert!(RESTORE_FAILED.load(Acquire) && !active());
+        assert_eq!(IDS[0].load(Acquire), 64);
+        assert_eq!(fake.update_skeleton.load(Acquire), 7);
     }
 }
