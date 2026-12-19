@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
 pub const PROJECT: &str = "TheValkyrja/frame-finger-tuning-standalone";
 /// Identifiers only. The installer must verify the signature over the original bytes.
-pub const TRUSTED_KEY_IDS: &[&str] = &["release-2026-primary"];
+pub const TRUSTED_KEY_IDS: &[&str] = &["release-2026-primary", "release-2026-secondary"];
 pub const SIGNATURE_LEN: usize = 64;
 pub const MAX_ARCHIVE_BYTES: u64 = 64 << 20;
 pub const MAX_TOTAL_BYTES: u64 = 128 << 20;

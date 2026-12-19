@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/frame-protocol", "crates/frame-pairing-proto"]
+members = [".", "crates/frame-protocol", "crates/frame-pairing-proto", "crates/frame-task-runner"]
 resolver = "2"
 
 [package]
