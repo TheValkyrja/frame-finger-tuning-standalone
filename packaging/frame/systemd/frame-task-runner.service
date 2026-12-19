@@ -1,0 +1,13 @@
+# Frame Finger Tuning standalone task runner (independent of steamvr.service)
+[Unit]
+Description=Frame Finger Tuning - standalone task recovery runner
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/frame-finger-release/manager/current/frame-task-runner resume
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

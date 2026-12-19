@@ -1,0 +1,11 @@
+[Desktop Entry]
+# Frame Finger Correction release launcher
+Type=Application
+Name=Frame Finger Tuning - VR Calibration
+Name[zh_CN]=Frame 指尖调校 · VR 校准
+Name[ja]=Frame 指の調整 · VR キャリブレーション
+Comment=Open the in-VR ten-finger calibration overlay
+Comment[zh_CN]=打开头显内十指校准面板
+Exec="__EXEC_PATH__"
+Terminal=false
+Categories=Utility;

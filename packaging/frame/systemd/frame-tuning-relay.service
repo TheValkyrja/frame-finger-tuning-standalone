@@ -1,0 +1,15 @@
+# Frame Finger Tuning standalone relay (runs independently so pairing works without Steam Link)
+[Unit]
+Description=Frame Finger Tuning - paired Steam Link relay and pairing service
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/frame-finger-release/manager/current/frame-tuning-relay
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
