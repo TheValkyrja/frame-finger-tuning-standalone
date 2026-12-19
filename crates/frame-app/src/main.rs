@@ -1,4 +1,3 @@
-#[cfg(windows)]
 fn main() -> eframe::Result<()> {
     use frame_app::{
         backend::FrameBackend,
@@ -21,23 +20,4 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(ManagerApp::new(backend)))
         }),
     )
-}
-
-#[cfg(not(windows))]
-fn main() {
-    use frame_app::{
-        backend::{Backend, FrameBackend},
-        state::derive_local_health,
-    };
-
-    let backend = FrameBackend::from_env();
-    let snap = backend.poll_snapshot();
-    let health = derive_local_health(&snap.runner, snap.curl.as_ref());
-    println!(
-        "frame-app (headless): health={} installed={} relay_reachable={} peers={}",
-        health.title(),
-        snap.runner.installed,
-        snap.relay_reachable,
-        snap.peers.len()
-    );
 }

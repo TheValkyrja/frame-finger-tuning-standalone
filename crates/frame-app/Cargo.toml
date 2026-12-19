@@ -13,7 +13,4 @@ frame-protocol = { path = "../frame-protocol" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "=1.0.157"
 
-# Desktop GUI (`eframe`). Gated to Windows under `--locked` CI until Cargo.lock adds
-# Linux winit `wayland`/`x11` backends for Steam Frame ARM64 release builds.
-[target.'cfg(windows)'.dependencies]
-eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
