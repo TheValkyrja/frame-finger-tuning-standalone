@@ -3,7 +3,7 @@
 use framecurl_link_daemon::{
     discovery::{resolve_candidates, SystemDiscovery},
     session::{run_tls_session, SessionError},
-    store::{default_link_dir, update_host_cache, write_atomic_text, FilePeerStore, PeerStore},
+    store::{default_link_dir, write_atomic_text, FilePeerStore, PeerStore},
     telemetry::{read_logged_steamvr_version, FileDriverStatusReader},
 };
 use std::{
@@ -43,9 +43,13 @@ fn run_daemon() -> Result<(), &'static str> {
         .ok()
         .and_then(|s| parse_session_token(&s))
         .ok_or("missing_session_token")?;
-    let expected_driver_pid = env::var("FRAMECURL_DRIVER_PID")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok());
+    let expected_driver_pid = Some(
+        env::var("FRAMECURL_DRIVER_PID")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|v| *v != 0)
+            .ok_or("missing_driver_pid")?,
+    );
 
     let store = FilePeerStore::new(&root);
     let status_reader = FileDriverStatusReader::new(&root);
@@ -53,11 +57,18 @@ fn run_daemon() -> Result<(), &'static str> {
     let steamvr_ver = read_logged_steamvr_version(discovery.openvr_log_dir().as_deref());
     let stop = AtomicBool::new(false);
 
+    let (diagnostics, rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let root_rates = root.clone();
+    thread::spawn(move || {
+        while let Ok(line) = rx.recv() {
+            write_atomic_text(&root_rates, "rates.txt", &line);
+        }
+    });
     let mut preferred: Option<SocketAddr> = None;
     let mut tries: usize = 0;
 
     loop {
-        let mut peer = match store.load() {
+        let peer = match store.load() {
             Ok(Some(p)) => p,
             Ok(None) => {
                 write_status(&root, "waiting-for-pairing");
@@ -92,9 +103,9 @@ fn run_daemon() -> Result<(), &'static str> {
                 continue;
             }
 
-            let root_rates = root.clone();
+            let sender = diagnostics.clone();
             let rates_cb: Box<dyn FnMut(String) + Send> = Box::new(move |line| {
-                write_atomic_text(&root_rates, "rates.txt", &line);
+                let _ = sender.try_send(line);
             });
             let root_status = root.clone();
             let mut authenticated = false;
@@ -110,16 +121,16 @@ fn run_daemon() -> Result<(), &'static str> {
                 |msg| {
                     if msg == "authenticated" {
                         authenticated = true;
+                        if let SocketAddr::V4(v4) = addr {
+                            let _ = store.refresh(&peer, *v4.ip());
+                        }
                     }
-                    write_status(&root_status, &format!("{msg} peer={addr}"));
+                    write_status(&root_status, msg);
                 },
                 Some(rates_cb),
             );
             if authenticated {
                 preferred = Some(addr);
-                if let SocketAddr::V4(v4) = addr {
-                    let _ = update_host_cache(&store, &mut peer, *v4.ip());
-                }
             }
             match res {
                 Ok(()) => {

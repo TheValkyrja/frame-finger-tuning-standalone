@@ -424,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_verify = sub.add_parser("verify", help="Verify a layered FrameFingerTuning-ARM64.tar.gz")
     p_verify.add_argument("archive", type=Path)
-    p_verify.add_argument("--pub-key", type=Path, help="Optional Ed25519 public key PEM for openssl verification")
+    p_verify.add_argument("--pub-key", type=Path, required=True, help="Trusted Ed25519 public key PEM for openssl verification")
 
     args = parser.parse_args(argv)
     try:

@@ -1,7 +1,7 @@
 use crate::devices::valid_usb_serial;
 use crate::error::{AdbError, Result};
 use crate::exec::AdbExecutor;
-use crate::probe::probe_native_frame_host;
+use crate::probe::{probe_bound, usb_transport};
 use frame_protocol::peer::{valid_peer_id, PairedVia, PeerConfigV2, ProtocolHint};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -57,7 +57,7 @@ fn generate_peer_id() -> Result<Zeroizing<String>> {
 ///
 /// Parameters are passed via single-line JSON on stdin (avoiding remote shell word splitting
 /// or injection for PC names containing spaces/quotes), and the key material is read strictly
-/// in memory over `adb exec-out` into a `Zeroizing<PeerConfigV2>`.
+/// in memory over `adb shell -T` into a `Zeroizing<PeerConfigV2>`.
 pub fn direct_pair_usb(
     exec: &dyn AdbExecutor,
     serial: &str,
@@ -82,7 +82,8 @@ pub fn direct_pair_usb(
     };
 
     // Re-verify target is an authorized native Steam Frame Linux ARM64 host.
-    let _host = probe_native_frame_host(exec, serial)?;
+    let id = usb_transport(exec, serial)?;
+    let _host = probe_bound(exec, &id)?;
 
     let req = DirectPairRequest {
         pc_name,
@@ -94,7 +95,7 @@ pub fn direct_pair_usb(
     stdin_json.push(b'\n');
 
     let out = exec.run_capture(
-        &["-s", serial, "exec-out", "sh", "-c", REMOTE_PAIR_CMD],
+        &["-t", &id, "shell", "-T", REMOTE_PAIR_CMD],
         Some(&stdin_json),
         MAX_PAIR_RESPONSE_BYTES,
     )?;

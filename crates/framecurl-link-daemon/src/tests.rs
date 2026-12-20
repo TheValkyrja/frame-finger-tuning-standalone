@@ -8,7 +8,7 @@ use frame_protocol::{
     peer::{PairedVia, PeerConfigV2, ProtocolHint},
     stream::{
         ControlOpcode, DriverState, Fca1Hello, Fca2Hello, Fcc1Control, Fcs2UdpEnvelope,
-        Fct1Telemetry, CAP_CONTROL_FCC1, CAP_TELEMETRY_FCT1, FCA1_ACK, FC01_LEN, FCS2_LEN,
+        Fct1Telemetry, CAP_CONTROL_FCC1, CAP_TELEMETRY_FCT1, FC01_LEN, FCA1_ACK, FCS2_LEN,
         FCT1_LEN,
     },
 };
@@ -348,6 +348,13 @@ fn fct1_telemetry_separates_output_hz_from_driver_submission_and_stale_status() 
     // Baseline sample.
     let s0 = collector.sample(t0, interp, &reader);
     assert_eq!(s0.driver_state, DriverState::Ready);
+    assert_eq!(s0.synced_mask, 0);
+    assert_eq!(
+        TelemetryCollector::new(None, "2.9.6".into())
+            .sample(t0, interp, &reader)
+            .driver_state,
+        DriverState::WaitingDriver
+    );
 
     // Case 1: DLL stops submitting (submitted=[100, 100] unchanged) while interpolator runs at 100 Hz.
     let s1 = collector.sample(t0 + Duration::from_millis(500), interp, &reader);
@@ -622,4 +629,41 @@ fn fca2_never_downgrades_on_auth_reject_or_wrong_cert_and_exchanges_fct1() {
     );
     assert!(saw_auth);
     srv_thread.join().unwrap();
+}
+#[test]
+fn cached_address_cannot_revive_or_replace_pairing() {
+    use crate::store::{update_host_cache, FilePeerStore, PeerStore};
+    let dir = std::env::temp_dir().join(format!(
+        "pair-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let store = FilePeerStore::new(&dir);
+    let mut old = PeerConfigV2 {
+        version: 2,
+        id: "ab".repeat(16),
+        key: [1; 32],
+        cert_der: vec![1; 180],
+        port: 43521,
+        hostname: None,
+        host_cache: None,
+        protocol_hint: ProtocolHint::Fca2,
+        paired_via: PairedVia::WirelessSas,
+    };
+    let ip = Ipv4Addr::new(192, 168, 1, 3);
+    store.save(&old).unwrap();
+    assert!(update_host_cache(&store, &mut old, ip).unwrap());
+    old.host_cache = None;
+    store.forget().unwrap();
+    assert!(!update_host_cache(&store, &mut old, ip).unwrap());
+    assert!(store.load().unwrap().is_none());
+    let mut next = PeerConfigV2::from_json_bytes(&serde_json::to_vec(&old).unwrap()).unwrap();
+    next.key = [2; 32];
+    store.save(&next).unwrap();
+    assert!(!update_host_cache(&store, &mut old, ip).unwrap());
+    assert!(*store.load().unwrap().unwrap() == next);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

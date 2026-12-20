@@ -31,27 +31,37 @@ pub fn parse_probe_output(stdout: &str) -> Result<NativeHostInfo> {
     for line in stdout.lines() {
         let trimmed = line.trim_end_matches('\r');
         if let Some((k, v)) = trimmed.split_once('=') {
-            kv.insert(k.trim(), v.trim());
+            if kv.insert(k.trim(), v.trim()).is_some() {
+                return Err(AdbError::InvalidInput("duplicate_probe_field"));
+            }
         }
     }
     let get = |k: &str| kv.get(k).copied().unwrap_or("");
 
-    if get("android_prop") == "1" || !get("getprop").is_empty() || get("lepton") == "1" {
+    if get("android_prop") != "0"
+        || !kv.contains_key("getprop")
+        || !get("getprop").is_empty()
+        || get("lepton") != "0"
+    {
         return Err(AdbError::NotNativeFrameHost {
             reason: "android_or_lepton_container",
         });
     }
     if get("os") != "Linux" {
-        return Err(AdbError::NotNativeFrameHost { reason: "not_linux" });
+        return Err(AdbError::NotNativeFrameHost {
+            reason: "not_linux",
+        });
     }
     if get("arch") != "aarch64" {
         return Err(AdbError::NotNativeFrameHost {
             reason: "not_aarch64",
         });
     }
-    let uid: u32 = get("uid").parse().map_err(|_| AdbError::NotNativeFrameHost {
-        reason: "invalid_uid",
-    })?;
+    let uid: u32 = get("uid")
+        .parse()
+        .map_err(|_| AdbError::NotNativeFrameHost {
+            reason: "invalid_uid",
+        })?;
     if uid == 0 {
         return Err(AdbError::NotNativeFrameHost {
             reason: "root_not_allowed",
@@ -87,11 +97,51 @@ pub fn probe_native_frame_host(exec: &dyn AdbExecutor, serial: &str) -> Result<N
     if !valid_usb_serial(serial) {
         return Err(AdbError::InvalidSerial);
     }
-    let out = exec.run_capture(
-        &["-s", serial, "exec-out", "sh", "-c", PROBE_SCRIPT],
-        None,
-        8192,
-    )?;
+    let id = usb_transport(exec, serial)?;
+    probe_bound(exec, &id)
+}
+pub(crate) fn usb_transport(exec: &dyn AdbExecutor, serial: &str) -> Result<String> {
+    if !valid_usb_serial(serial) {
+        return Err(AdbError::InvalidSerial);
+    }
+    let devices = crate::enumerate_devices(exec)?;
+    let mut matches = devices.eligible.iter().filter(|d| d.serial == serial);
+    let selected = matches.next().ok_or(AdbError::InvalidSerial)?;
+    if matches.next().is_some() || devices.rejected.iter().any(|r| r.serial == serial) {
+        return Err(AdbError::InvalidSerial);
+    }
+    let id = selected
+        .transport_id
+        .as_ref()
+        .filter(|s| {
+            s.parse::<u64>()
+                .is_ok_and(|v| v > 0 && v.to_string() == **s)
+        })
+        .ok_or(AdbError::InvalidSerial)?;
+    if selected.usb_port.as_deref().is_none_or(str::is_empty) {
+        // Some Windows adb backends omit usb: in devices -l. -d selects USB only
+        // and fails if there is no unambiguous physical target.
+        let usb = exec.run_capture(&["-d", "get-serialno"], None, 256)?;
+        if usb.exit_code != Some(0)
+            || std::str::from_utf8(&usb.stdout).ok().map(str::trim) != Some(serial)
+        {
+            return Err(AdbError::InvalidSerial);
+        }
+    }
+    let features = exec.run_capture(&["-t", id, "features"], None, 8192)?;
+    if features.exit_code != Some(0)
+        || !std::str::from_utf8(&features.stdout)
+            .unwrap_or_default()
+            .trim()
+            .split([',', '\n'])
+            .any(|s| s == "shell_v2")
+    {
+        return Err(AdbError::InvalidInput("shell_v2"));
+    }
+    Ok(id.clone())
+}
+pub(crate) fn probe_bound(exec: &dyn AdbExecutor, id: &str) -> Result<NativeHostInfo> {
+    let out = exec.run_capture(&["-t", id, "shell", "-T", PROBE_SCRIPT], None, 8192)?;
     if out.exit_code != Some(0) {
         return Err(AdbError::CommandFailed {
             step: "probe_host",

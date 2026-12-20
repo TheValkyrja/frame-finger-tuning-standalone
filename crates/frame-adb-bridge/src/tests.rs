@@ -39,6 +39,7 @@ struct MockExec {
     pushes: Mutex<Vec<(String, String)>>,
     captured_stdin: Mutex<Option<Vec<u8>>>,
     runner_exit: Option<i32>,
+    receipt: String,
 }
 
 impl Default for MockExec {
@@ -52,6 +53,7 @@ impl Default for MockExec {
             pushes: Mutex::new(Vec::new()),
             captured_stdin: Mutex::new(None),
             runner_exit: Some(0),
+            receipt: String::new(),
         }
     }
 }
@@ -67,13 +69,27 @@ impl AdbExecutor for MockExec {
             *self.captured_stdin.lock().unwrap() = Some(bytes.to_vec());
         }
         let joined = args.join(" ");
+        if args == ["devices", "-l"] {
+            return Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: Zeroizing::new(b"SF2026USB001 device usb:1-2 transport_id:17\n".to_vec()),
+            });
+        }
+        assert_eq!(&args[..2], &["-t", "17"]);
+        if args[2] == "features" {
+            return Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: Zeroizing::new(b"cmd\nshell_v2\n".to_vec()),
+            });
+        }
+        assert_eq!(&args[2..4], &["shell", "-T"]);
         if joined.contains("uname -s") {
             return Ok(CommandOutput {
                 exit_code: self.probe_exit,
                 stdout: Zeroizing::new(self.probe_reply.as_bytes().to_vec()),
             });
         }
-        if joined.contains("mktemp -d") {
+        if joined.contains("mkdir -m") {
             return Ok(CommandOutput {
                 exit_code: Some(0),
                 stdout: Zeroizing::new(b"/tmp/frame-adb-deploy.test123\n".to_vec()),
@@ -92,12 +108,7 @@ impl AdbExecutor for MockExec {
             });
         }
         if joined.contains("direct-pair-usb") {
-            let body = self
-                .pair_reply
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_default();
+            let body = self.pair_reply.lock().unwrap().clone().unwrap_or_default();
             if body.len() > max_stdout {
                 return Err(AdbError::OutputTooLarge);
             }
@@ -106,7 +117,7 @@ impl AdbExecutor for MockExec {
                 stdout: Zeroizing::new(body),
             });
         }
-        if joined.contains("rm -rf") {
+        if joined.contains("rmdir --") {
             return Ok(CommandOutput {
                 exit_code: Some(0),
                 stdout: Zeroizing::new(Vec::new()),
@@ -118,14 +129,10 @@ impl AdbExecutor for MockExec {
         })
     }
 
-    fn run_streaming(
-        &self,
-        args: &[&str],
-        on_line: &mut dyn FnMut(&str),
-    ) -> Result<Option<i32>> {
+    fn run_streaming(&self, args: &[&str], on_line: &mut dyn FnMut(&str)) -> Result<Option<i32>> {
         let joined = args.join(" ");
         if joined.contains("install --bundle") {
-            on_line(r#"{"task_id":"0123456789abcdef0123456789abcdef","status":"succeeded"}"#);
+            on_line(&self.receipt);
             return Ok(self.runner_exit);
         }
         Ok(Some(1))
@@ -186,7 +193,10 @@ fn build_signed_bundle(dir: &Path, tamper_sig: bool) -> (PathBuf, Keys, String) 
         "manager/desktop/frame-finger-manager.desktop",
         "manager/desktop/frame-finger-calibration.desktop",
     ] {
-        files.insert(name.into(), b"# Frame Finger\nExec=__EXEC_PATH__\n".to_vec());
+        files.insert(
+            name.into(),
+            b"# Frame Finger\nExec=__EXEC_PATH__\n".to_vec(),
+        );
     }
 
     let manifest = BundleManifest {
@@ -293,6 +303,8 @@ fn distinguishes_native_steam_frame_host_from_lepton_android_and_root() {
     assert!(ok.runner_installed);
 
     let bad_cases = [
+        NATIVE_PROBE_OK.replace("android_prop=0\n", ""),
+        NATIVE_PROBE_OK.replace("lepton=0\n", ""),
         NATIVE_PROBE_OK.replace("android_prop=0", "android_prop=1"),
         NATIVE_PROBE_OK.replace("getprop=", "getprop=14"),
         NATIVE_PROBE_OK.replace("lepton=0", "lepton=1"),
@@ -302,7 +314,10 @@ fn distinguishes_native_steam_frame_host_from_lepton_android_and_root() {
     ];
     for case in bad_cases {
         let err = parse_probe_output(&case).unwrap_err();
-        assert!(matches!(err, AdbError::NotNativeFrameHost { .. }), "{err:?}");
+        assert!(
+            matches!(err, AdbError::NotNativeFrameHost { .. }),
+            "{err:?}"
+        );
     }
 }
 
@@ -334,7 +349,8 @@ fn valid_bundle_deploys_and_streams_task_id() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
     let (archive, keys, archive_sha) = build_signed_bundle(&tmp, false);
-    let mock = MockExec::default();
+    let (_guard, id, _) = frame_task_runner::unpack(&archive, tmp.join("check"), keys).unwrap();
+    let mut mock=MockExec{receipt:serde_json::json!({"schema_ver":1,"action":"install","task_id":"0123456789abcdef0123456789abcdef","status":"succeeded","phase":"committed","source_bundle_id":id}).to_string(),..Default::default()};
     *mock.remote_sha_override.lock().unwrap() = Some(archive_sha.clone());
     let mut logs = Vec::new();
 
@@ -354,6 +370,23 @@ fn valid_bundle_deploys_and_streams_task_id() {
         Some("0123456789abcdef0123456789abcdef")
     );
     assert_eq!(mock.pushes.lock().unwrap().len(), 1);
+    for line in [
+        "",
+        r#"{"error":"verification"}"#,
+        r#"{"task_id":"0123456789abcdef0123456789abcdef","status":"succeeded"}"#,
+    ] {
+        mock.receipt = line.into();
+        assert!(deploy_bundle(
+            &mock,
+            "SF2026USB001",
+            &archive,
+            keys,
+            DeployOptions::default(),
+            &mut |_| {}
+        )
+        .is_err());
+    }
+    drop(_guard);
     let _ = fs::remove_dir_all(&tmp);
 }
 

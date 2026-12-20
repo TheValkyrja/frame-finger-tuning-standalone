@@ -10,6 +10,18 @@ use zeroize::Zeroizing;
 pub trait PeerStore: Send + Sync {
     fn load(&self) -> io::Result<Option<Zeroizing<PeerConfigV2>>>;
     fn save(&self, peer: &PeerConfigV2) -> io::Result<()>;
+    /// Disk implementations must serialize this check with replacement and deletion.
+    fn refresh(&self, peer: &PeerConfigV2, ip: Ipv4Addr) -> io::Result<bool> {
+        let Some(mut current) = self.load()? else {
+            return Ok(false);
+        };
+        if *current != *peer {
+            return Ok(false);
+        }
+        current.host_cache = Some(ip);
+        self.save(&current)?;
+        Ok(true)
+    }
 }
 
 pub fn update_host_cache(
@@ -20,8 +32,10 @@ pub fn update_host_cache(
     if !is_valid_private_ipv4(ip) || peer.host_cache == Some(ip) {
         return Ok(false);
     }
+    if !store.refresh(peer, ip)? {
+        return Ok(false);
+    }
     peer.host_cache = Some(ip);
-    store.save(peer)?;
     Ok(true)
 }
 
@@ -143,6 +157,41 @@ impl PeerStore for FilePeerStore {
     }
 
     fn save(&self, peer: &PeerConfigV2) -> io::Result<()> {
+        let _lock = self.lock()?;
+        self.write_peer(peer)
+    }
+    fn refresh(&self, peer: &PeerConfigV2, ip: Ipv4Addr) -> io::Result<bool> {
+        let _lock = self.lock()?;
+        let Some(mut current) = self.load()? else {
+            return Ok(false);
+        };
+        if *current != *peer || !is_valid_private_ipv4(ip) {
+            return Ok(false);
+        }
+        current.host_cache = Some(ip);
+        self.write_peer(&current)?;
+        Ok(true)
+    }
+}
+impl FilePeerStore {
+    fn lock(&self) -> io::Result<fs::File> {
+        fs::create_dir_all(&self.root)?;
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join("peer.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+    pub fn forget(&self) -> io::Result<()> {
+        let _lock = self.lock()?;
+        match fs::remove_file(self.path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+    fn write_peer(&self, peer: &PeerConfigV2) -> io::Result<()> {
         peer.validate()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid peer config"))?;
         fs::create_dir_all(&self.root)?;
@@ -152,8 +201,12 @@ impl PeerStore for FilePeerStore {
         #[cfg(not(windows))]
         let out = plain;
 
+        use std::io::Write;
         let tmp = self.root.join("peer.new");
-        fs::write(&tmp, &*out)?;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&out)?;
+        f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, self.path())
     }
 }

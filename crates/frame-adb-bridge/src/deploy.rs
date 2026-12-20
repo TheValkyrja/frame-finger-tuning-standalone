@@ -1,7 +1,7 @@
 use crate::devices::valid_usb_serial;
 use crate::error::{AdbError, Result};
 use crate::exec::AdbExecutor;
-use crate::probe::probe_native_frame_host;
+use crate::probe::{probe_bound, usb_transport};
 use frame_protocol::manifest::BundleManifest;
 use frame_task_runner::{unpack, Keys};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -43,15 +43,63 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn valid_remote_tmp_dir(path: &str) -> bool {
-    path.starts_with('/')
-        && path.len() <= 256
-        && !path.contains("..")
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+struct Snapshot(PathBuf);
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
-
+impl Snapshot {
+    fn capture(src: &Path) -> Result<Self> {
+        use std::io::Read;
+        let path = temp_stage_path()?;
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
+            .map_err(|_| AdbError::Io("private_stage"))?;
+        let snapshot = Self(path);
+        let input = File::open(src).map_err(|_| AdbError::Io("open_archive"))?;
+        if !input.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(AdbError::InvalidInput("archive"));
+        }
+        let mut file =
+            File::create_new(snapshot.0.join("bundle")).map_err(|_| AdbError::Io("snapshot"))?;
+        let max = frame_protocol::manifest::MAX_ARCHIVE_BYTES;
+        if io::copy(&mut input.take(max + 1), &mut file).map_err(|_| AdbError::Io("snapshot"))?
+            > max
+        {
+            return Err(AdbError::InvalidInput("archive_size"));
+        }
+        Ok(snapshot)
+    }
+}
+#[derive(serde::Deserialize)]
+struct Receipt {
+    schema_ver: u32,
+    task_id: String,
+    source_bundle_id: String,
+    action: frame_protocol::task::TaskAction,
+    status: frame_protocol::task::TaskStatus,
+    phase: frame_protocol::task::TaskPhase,
+    error_code: Option<String>,
+}
+fn committed(line: &str, id: &str) -> Option<String> {
+    use frame_protocol::task::{TaskAction, TaskPhase, TaskStatus};
+    let r: Receipt = serde_json::from_str(line).ok()?;
+    (r.schema_ver == 1
+        && matches!(r.action, TaskAction::Install | TaskAction::Upgrade)
+        && r.source_bundle_id == id
+        && r.error_code.is_none()
+        && r.phase == TaskPhase::Committed
+        && r.status == TaskStatus::Succeeded
+        && frame_protocol::peer::valid_peer_id(&r.task_id))
+    .then_some(r.task_id)
+}
 fn map_verify_err(err: &io::Error) -> AdbError {
     let reason = match err.to_string().as_str() {
         "signature" => "signature",
@@ -83,46 +131,39 @@ pub fn deploy_bundle(
 
     // 1. Fail-closed Ed25519 signature + tar + member verification BEFORE any ADB push.
     on_progress("verifying_local_bundle");
-    let stage_dir = temp_stage_path()?;
+    let snapshot = Snapshot::capture(archive_path)?;
+    let file = snapshot.0.join("bundle");
+    let archive_path = file.as_path();
+    let stage_dir = snapshot.0.join("verified");
     let (stage, bundle_id, manifest): (_, String, BundleManifest) =
         unpack(archive_path, stage_dir, keys).map_err(|e| map_verify_err(&e))?;
     let archive_sha256 = sha256_file(archive_path)?;
 
     // 2. Verify physical target is a native Steam Frame Linux ARM64 host.
     on_progress("probing_native_host");
-    let host = probe_native_frame_host(exec, serial)?;
-
-    // 3. Create restricted remote temporary directory (umask 077).
-    let mktemp_out = exec.run_capture(
-        &[
-            "-s",
-            serial,
-            "exec-out",
-            "sh",
-            "-c",
-            "umask 077; mktemp -d \"${TMPDIR:-/tmp}/frame-adb-deploy.XXXXXXXX\"",
-        ],
-        None,
-        1024,
-    )?;
-    if mktemp_out.exit_code != Some(0) {
+    let id = usb_transport(exec, serial)?;
+    let host = probe_bound(exec, &id)?;
+    if !host.user_bus_ready {
+        return Err(AdbError::InvalidInput("user_bus"));
+    }
+    // Select the name locally. No remote stdout is ever used as a deletion path.
+    let mut nonce = [0; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| AdbError::RandomFailed)?;
+    let remote_dir = format!("/tmp/frame-adb-deploy.{:032x}", u128::from_be_bytes(nonce));
+    let create = format!("umask 077; mkdir -m 700 -- {remote_dir}");
+    let created = exec.run_capture(&["-t", &id, "shell", "-T", &create], None, 512)?;
+    if created.exit_code != Some(0) {
         return Err(AdbError::CommandFailed {
-            step: "mktemp",
-            code: mktemp_out.exit_code,
+            step: "mkdir",
+            code: created.exit_code,
         });
     }
-    let remote_dir = std::str::from_utf8(&mktemp_out.stdout)
-        .map_err(|_| AdbError::InvalidInput("remote_dir_utf8"))?
-        .trim()
-        .to_owned();
-    if !valid_remote_tmp_dir(&remote_dir) {
-        return Err(AdbError::InvalidInput("remote_dir"));
-    }
-
     let deploy_outcome = (|| -> Result<Option<String>> {
         let remote_archive = format!("{remote_dir}/FrameFingerTuning-ARM64.tar.gz");
         on_progress("pushing_bundle");
-        exec.push_file(serial, archive_path, &remote_archive)?;
+        exec.push_file(&id, archive_path, &remote_archive)?;
 
         let remote_runner = if host.runner_installed {
             "$HOME/.local/share/frame-finger-release/manager/current/frame-task-runner".to_owned()
@@ -130,15 +171,29 @@ pub fn deploy_bundle(
             let local_runner = stage.path().join("manager/frame-task-runner");
             let dst = format!("{remote_dir}/frame-task-runner");
             on_progress("pushing_bootstrap_runner");
-            exec.push_file(serial, &local_runner, &dst)?;
+            exec.push_file(&id, &local_runner, &dst)?;
+            let expected = &manifest
+                .files
+                .get("manager/frame-task-runner")
+                .ok_or(AdbError::RemoteHashMismatch)?
+                .sha256;
+            let check = format!("sha256sum {dst}");
+            let res = exec.run_capture(&["-t", &id, "shell", "-T", &check], None, 512)?;
+            if res.exit_code != Some(0)
+                || std::str::from_utf8(&res.stdout)
+                    .ok()
+                    .and_then(|s| s.split_whitespace().next())
+                    != Some(expected.as_str())
+            {
+                return Err(AdbError::RemoteHashMismatch);
+            }
             dst
         };
 
         // Verify pushed archive SHA-256 on the headset before invoking frame-task-runner.
         on_progress("verifying_remote_sha256");
         let sha_cmd = format!("sha256sum \"{remote_archive}\" | awk '{{print $1}}'");
-        let sha_out =
-            exec.run_capture(&["-s", serial, "exec-out", "sh", "-c", &sha_cmd], None, 512)?;
+        let sha_out = exec.run_capture(&["-t", &id, "shell", "-T", &sha_cmd], None, 512)?;
         if sha_out.exit_code != Some(0) {
             return Err(AdbError::CommandFailed {
                 step: "remote_sha256",
@@ -164,7 +219,7 @@ pub fn deploy_bundle(
         }
 
         let exec_cmd = if host.runner_installed {
-            format!("exec {remote_runner} install --bundle \"{remote_archive}\"{flags}")
+            format!("exec \"{remote_runner}\" install --bundle \"{remote_archive}\"{flags}")
         } else {
             format!(
                 "chmod 0700 \"{remote_runner}\" && exec \"{remote_runner}\" install --bundle \"{remote_archive}\"{flags}"
@@ -173,17 +228,9 @@ pub fn deploy_bundle(
 
         on_progress("running_task_runner");
         let mut last_task_id = None;
-        let rc = exec.run_streaming(
-            &["-s", serial, "exec-out", "sh", "-c", &exec_cmd],
-            &mut |line| {
-                on_progress(line);
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    if let Some(id) = v.get("task_id").and_then(|x| x.as_str()) {
-                        last_task_id = Some(id.to_owned());
-                    }
-                }
-            },
-        )?;
+        let rc = exec.run_streaming(&["-t", &id, "shell", "-T", &exec_cmd], &mut |line| {
+            last_task_id = committed(line, &bundle_id);
+        })?;
 
         if rc != Some(0) {
             return Err(AdbError::CommandFailed {
@@ -191,12 +238,14 @@ pub fn deploy_bundle(
                 code: rc,
             });
         }
-        Ok(last_task_id)
+        last_task_id
+            .map(Some)
+            .ok_or(AdbError::InvalidInput("uncommitted_task"))
     })();
 
     // Best-effort cleanup of remote temp directory regardless of install outcome.
-    let cleanup_cmd = format!("rm -rf -- \"{remote_dir}\"");
-    let _ = exec.run_capture(&["-s", serial, "exec-out", "sh", "-c", &cleanup_cmd], None, 256);
+    let cleanup_cmd = format!("rm -f -- {remote_dir}/FrameFingerTuning-ARM64.tar.gz {remote_dir}/frame-task-runner && rmdir -- {remote_dir}");
+    let _ = exec.run_capture(&["-t", &id, "shell", "-T", &cleanup_cmd], None, 256);
 
     let task_id = deploy_outcome?;
     Ok(DeployResult {

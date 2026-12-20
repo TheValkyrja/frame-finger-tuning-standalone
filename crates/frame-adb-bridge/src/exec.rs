@@ -1,6 +1,6 @@
 use crate::error::{AdbError, Result};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -21,13 +21,9 @@ pub trait AdbExecutor {
         max_stdout: usize,
     ) -> Result<CommandOutput>;
 
-    fn run_streaming(
-        &self,
-        args: &[&str],
-        on_line: &mut dyn FnMut(&str),
-    ) -> Result<Option<i32>>;
+    fn run_streaming(&self, args: &[&str], on_line: &mut dyn FnMut(&str)) -> Result<Option<i32>>;
 
-    fn push_file(&self, serial: &str, local_path: &Path, remote_path: &str) -> Result<()>;
+    fn push_file(&self, transport_id: &str, local_path: &Path, remote_path: &str) -> Result<()>;
 }
 
 /// Production ADB executor backed by an explicitly provided `adb` binary path.
@@ -85,80 +81,93 @@ impl AdbExecutor for ProcessAdbExecutor {
             // Keep stderr strictly separated from stdout so diagnostics never taint pairing payloads.
             .stderr(Stdio::null());
 
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+        let limit = if args.contains(&"push") || args.iter().any(|a| a.contains("install --bundle"))
+        {
+            240
+        } else {
+            15
+        };
+        let deadline = Instant::now() + Duration::from_secs(limit);
         let mut child = cmd.spawn().map_err(|_| AdbError::AdbUnavailable)?;
-        if let Some(payload) = stdin_bytes {
-            if let Some(mut stdin) = child.stdin.take() {
-                let write_res = stdin.write_all(payload);
-                drop(stdin);
-                if write_res.is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(AdbError::CommandFailed {
-                        step: "stdin_write",
-                        code: None,
+        let result = (|| {
+            let stdout = child.stdout.take().ok_or(AdbError::Io("stdout"))?;
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut buf = Zeroizing::new(Vec::new());
+                let res = stdout
+                    .take(max_stdout.saturating_add(1) as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|_| AdbError::Io("read_stdout"))
+                    .and_then(|len| {
+                        if len > max_stdout {
+                            Err(AdbError::OutputTooLarge)
+                        } else {
+                            Ok(buf)
+                        }
+                    });
+                let _ = tx.send(res);
+            });
+            if let Some(payload) = stdin_bytes {
+                if payload.len() > 8192 {
+                    return Err(AdbError::InvalidInput("stdin"));
+                }
+                let mut input = child.stdin.take().ok_or(AdbError::Io("stdin"))?;
+                let data = Zeroizing::new(payload.to_vec());
+                let (done, wait) = mpsc::channel();
+                thread::spawn(move || {
+                    let res = input.write_all(&data);
+                    drop(input);
+                    let _ = done.send(res);
+                });
+                wait.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|_| AdbError::Io("timeout"))?
+                    .map_err(|_| AdbError::Io("stdin"))?;
+            }
+            let stdout = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| AdbError::Io("timeout"))??;
+            while Instant::now() < deadline {
+                if let Some(exit) = child.try_wait().map_err(|_| AdbError::Io("wait_adb"))? {
+                    return Ok(CommandOutput {
+                        exit_code: exit.code(),
+                        stdout,
                     });
                 }
+                thread::sleep(Duration::from_millis(10));
             }
+            Err(AdbError::Io("timeout"))
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-
-        let mut stdout_buf = Zeroizing::new(Vec::new());
-        if let Some(stdout) = child.stdout.take() {
-            let mut limited = stdout.take(max_stdout.saturating_add(1) as u64);
-            limited
-                .read_to_end(&mut stdout_buf)
-                .map_err(|_| AdbError::Io("read_stdout"))?;
-            if stdout_buf.len() > max_stdout {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(AdbError::OutputTooLarge);
-            }
-        }
-
-        let status = child.wait().map_err(|_| AdbError::Io("wait_adb"))?;
-        Ok(CommandOutput {
-            exit_code: status.code(),
-            stdout: stdout_buf,
-        })
+        result
     }
-
-    fn run_streaming(
-        &self,
-        args: &[&str],
-        on_line: &mut dyn FnMut(&str),
-    ) -> Result<Option<i32>> {
-        reject_forbidden_subcommand(args)?;
-        let mut cmd = self.base_command();
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = cmd.spawn().map_err(|_| AdbError::AdbUnavailable)?;
-        if let Some(stdout) = child.stdout.take() {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let n = reader
-                    .read_line(&mut line)
-                    .map_err(|_| AdbError::Io("read_stream"))?;
-                if n == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if !trimmed.is_empty() {
-                    on_line(trimmed);
-                }
-            }
+    fn run_streaming(&self, args: &[&str], on_line: &mut dyn FnMut(&str)) -> Result<Option<i32>> {
+        // The task runner emits one bounded final task record.
+        let out = self.run_capture(args, None, 65536)?;
+        for line in std::str::from_utf8(&out.stdout)
+            .map_err(|_| AdbError::Io("utf8"))?
+            .lines()
+        {
+            on_line(line)
         }
-        let status = child.wait().map_err(|_| AdbError::Io("wait_adb"))?;
-        Ok(status.code())
+        Ok(out.exit_code)
     }
-
-    fn push_file(&self, serial: &str, local_path: &Path, remote_path: &str) -> Result<()> {
+    fn push_file(&self, transport_id: &str, local_path: &Path, remote_path: &str) -> Result<()> {
         let local_str = local_path
             .to_str()
             .ok_or(AdbError::InvalidInput("local_path_utf8"))?;
-        let out = self.run_capture(&["-s", serial, "push", local_str, remote_path], None, 65536)?;
+        let out = self.run_capture(
+            &["-t", transport_id, "push", local_str, remote_path],
+            None,
+            65536,
+        )?;
         if out.exit_code != Some(0) {
             return Err(AdbError::CommandFailed {
                 step: "push",

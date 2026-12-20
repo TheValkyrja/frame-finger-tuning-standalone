@@ -7,7 +7,7 @@ set -eu
 usage() {
     cat >&2 <<'EOF'
 Usage:
-  sh install-frame-standalone.sh --bundle <path/to/FrameFingerTuning-ARM64.tar.gz> [--sha256 <64-hex>] [--allow-stream-interrupt] [--no-restart]
+  sh install-frame-standalone.sh --bundle <path/to/FrameFingerTuning-ARM64.tar.gz> --sha256 <64-hex> [--allow-stream-interrupt] [--no-restart]
   sh install-frame-standalone.sh --url <https-url> --sha256 <64-hex> [--allow-stream-interrupt] [--no-restart]
 EOF
     exit 2
@@ -70,6 +70,11 @@ if [ -n "$bundle_url" ]; then
         echo "--sha256 is required when downloading via --url." >&2
         exit 2
     fi
+fi
+
+if [ -z "$expected_sha" ]; then
+    echo "Provide --sha256 from an independent trusted release channel." >&2
+    exit 2
 fi
 
 case "$(uname -s):$(uname -m)" in
@@ -219,4 +224,4 @@ if [ "$no_restart" -eq 1 ]; then
     set -- "$@" --no-restart
 fi
 
-exec "$runner" "$@"
+"$runner" "$@"

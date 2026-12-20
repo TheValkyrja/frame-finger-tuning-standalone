@@ -94,8 +94,7 @@ impl TelemetryCollector {
             if snap.age <= STATUS_MAX_AGE {
                 let pid = get_field(&snap.body, "pid=").parse::<u32>().ok();
                 let pid_ok = match (self.expected_driver_pid, pid) {
-                    (Some(expected), Some(actual)) => expected == actual,
-                    (None, Some(_)) => true,
+                    (Some(expected), Some(actual)) => expected != 0 && expected == actual,
                     _ => false,
                 };
                 if pid_ok {
@@ -118,11 +117,6 @@ impl TelemetryCollector {
                         .ok()
                         .filter(|v| *v <= 3)
                         .unwrap_or(0);
-                    let reported_synced = get_field(&snap.body, "synced=")
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|v| *v <= 3)
-                        .unwrap_or(0);
 
                     if let Some(counts) = parse_pair_u64(&snap.body, "submitted=[") {
                         if self.last_pid == pid {
@@ -133,10 +127,9 @@ impl TelemetryCollector {
                                         if counts[i] > self.last_submitted[i] {
                                             let delta = counts[i] - self.last_submitted[i];
                                             let hz = delta as f32 / dt;
-                                            submit_hz_x10[i] = (hz * 10.0)
-                                                .round()
-                                                .clamp(0.0, u16::MAX as f32)
-                                                as u16;
+                                            submit_hz_x10[i] =
+                                                (hz * 10.0).round().clamp(0.0, u16::MAX as f32)
+                                                    as u16;
                                             if received_mask & (1 << i) != 0 {
                                                 synced_mask |= 1 << i;
                                             }
@@ -144,16 +137,12 @@ impl TelemetryCollector {
                                     }
                                 }
                             }
-                        } else {
-                            // First observation of this driver PID: trust driver's own synced mask
-                            // until the next 500ms interval measures submission rate.
-                            synced_mask = received_mask & reported_synced;
                         }
                         self.last_pid = pid;
                         self.last_submitted = counts;
                         self.last_sample_at = Some(now);
                     } else {
-                        synced_mask = received_mask & reported_synced;
+                        self.last_sample_at = None;
                     }
                 } else {
                     self.last_sample_at = None;
@@ -204,9 +193,9 @@ pub fn read_logged_steamvr_version(log_dir: Option<&Path>) -> String {
         let ver = tail.split_whitespace().next().unwrap_or("");
         if ver.len() <= 12
             && ver.split('.').count() == 3
-            && ver
-                .split('.')
-                .all(|seg| !seg.is_empty() && seg.len() <= 3 && seg.bytes().all(|b| b.is_ascii_digit()))
+            && ver.split('.').all(|seg| {
+                !seg.is_empty() && seg.len() <= 3 && seg.bytes().all(|b| b.is_ascii_digit())
+            })
         {
             return ver.to_owned();
         }
