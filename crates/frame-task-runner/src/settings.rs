@@ -169,23 +169,24 @@ impl<S: SystemOps> Runner<S> {
             .ok()
             .and_then(|x| parse_mode(&x))
             .unwrap_or(13);
+        // The signed launcher only reads pc-disabled.json.
+        let marker = state.join("pc-disabled.json");
+        let old = state.join("disabled.json");
+        let stored = [&marker, &old].into_iter().find_map(|p| {
+            read::<Value>(p)
+                .ok()
+                .and_then(|d| parse_mode(&d["mode"].to_string()))
+                .filter(|m| *m != 0)
+        });
         if off {
-            if !self.disabled() {
-                save(&state.join("disabled.json"), &json!({"mode":v}))?;
-            }
+            let restore = stored.unwrap_or(if v == 0 { 13 } else { v });
+            save(&marker, &json!({"mode":restore}))?;
+            remove(&old)?;
             v = 0;
-        } else {
-            for n in ["pc-disabled.json", "disabled.json"] {
-                let p = state.join(n);
-                if p.exists() {
-                    v = read::<Value>(&p)
-                        .ok()
-                        .and_then(|d| parse_mode(&d["mode"].to_string()))
-                        .filter(|x| *x != 0)
-                        .unwrap_or(13);
-                    remove(&p)?;
-                }
-            }
+        } else if self.disabled() {
+            v = stored.unwrap_or(13);
+            remove(&old)?;
+            remove(&marker)?;
         }
         write(&mode, format!("{v}\n").as_bytes())
     }

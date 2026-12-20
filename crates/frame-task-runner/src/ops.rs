@@ -2,6 +2,9 @@ use super::*;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub trait SystemOps {
     fn systemctl_is_active(&self, unit: &str) -> Result<bool>;
+    fn systemctl_is_enabled(&self, _unit: &str) -> Result<bool> {
+        Err(err("service"))
+    }
     fn systemctl_start(&self, unit: &str) -> Result<()>;
     fn systemctl_restart(&self, unit: &str) -> Result<()>;
     fn systemctl_enable(&self, unit: &str) -> Result<()>;
