@@ -72,8 +72,11 @@ if [ -n "$bundle_url" ]; then
     fi
 fi
 
-if [ -z "$expected_sha" ]; then
-    echo "Provide --sha256 from an independent trusted release channel." >&2
+case "$expected_sha" in
+    *[!0-9a-fA-F]*|'') echo "Provide --sha256 from an independent trusted release channel." >&2; exit 2 ;;
+esac
+if [ "${#expected_sha}" -ne 64 ]; then
+    echo "Invalid --sha256 length." >&2
     exit 2
 fi
 
@@ -130,7 +133,7 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 archive_path = Path(sys.argv[1])
-expected_sha = sys.argv[2].strip().lower()
+expected_sha = sys.argv[2].lower()
 runner_out = Path(sys.argv[3])
 
 MAX_ARCHIVE_BYTES = 64 << 20
@@ -144,11 +147,10 @@ if size <= 0 or size > MAX_ARCHIVE_BYTES:
 
 with archive_path.open("rb") as f:
     actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
-if expected_sha:
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
-        sys.exit("Invalid --sha256 format (expected 64 lowercase hex chars).")
-    if actual_sha != expected_sha:
-        sys.exit(f"SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
+if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+    sys.exit("Invalid --sha256 format (expected 64 hex chars).")
+if actual_sha != expected_sha:
+    sys.exit(f"SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
 
 seen = set()
 total_size = 0
