@@ -83,3 +83,30 @@ pub struct GenerationState {
     pub previous: Option<String>,
     pub first_install: bool,
 }
+#[derive(serde::Deserialize)]
+pub struct TaskReceipt {
+    schema_ver: u32,
+    task_id: String,
+    source_bundle_id: String,
+    action: TaskAction,
+    status: TaskStatus,
+    phase: TaskPhase,
+    error_code: Option<String>,
+}
+impl TaskReceipt {
+    pub fn committed(exit: Option<i32>, bytes: &[u8], id: &str) -> Option<String> {
+        if exit != Some(0) || !crate::lowercase_hex(id, 64) {
+            return None;
+        }
+
+        let r: Self = serde_json::from_slice(bytes).ok()?;
+        (r.schema_ver == 1
+            && matches!(r.action, TaskAction::Install | TaskAction::Upgrade)
+            && r.source_bundle_id == id
+            && r.error_code.is_none()
+            && r.phase == TaskPhase::Committed
+            && r.status == TaskStatus::Succeeded
+            && crate::peer::valid_peer_id(&r.task_id))
+        .then_some(r.task_id)
+    }
+}

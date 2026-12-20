@@ -698,11 +698,49 @@ fn legacy_unit_migration_and_rollback() {
 }
 #[test]
 fn release_keys_are_provisioned_and_distinct() {
-    let p = RELEASE_KEYS.primary.expect("primary release key provisioned");
+    let p = RELEASE_KEYS
+        .primary
+        .expect("primary release key provisioned");
     let s = RELEASE_KEYS
         .secondary
         .expect("secondary release key provisioned");
     assert_ne!(p, [0u8; 32]);
     assert_ne!(s, [0u8; 32]);
     assert_ne!(p, s);
+}
+#[test]
+fn signed_online_update_binds_start_version_and_sequence() {
+    let f = Test::new();
+    f.install(1, false).unwrap();
+    let status = f.r.status(None).unwrap();
+    assert_eq!(status["release_ver"], "1.0.1");
+    assert_eq!(status["release_seq"], 1);
+    let start = f.r.generations().unwrap().unwrap().current;
+    let run = |v: u8, k: usize, ver: &str, from: &str| {
+        let path = f.pack(f.entries(v, k));
+        f.r.execute(
+            Install,
+            Options {
+                bundle: Some(path),
+                expected_ver: Some(ver.into()),
+                from_generation: Some(from.into()),
+                strict_seq: true,
+                ..Options::default()
+            },
+        )
+    };
+    assert!(run(1, 0, "1.0.1", &start).is_err());
+    assert!(run(2, 0, "1.0.3", &start).is_err());
+    assert!(run(2, 0, "1.0.2", &"0".repeat(64)).is_err());
+    f.check(1);
+    run(2, 0, "1.0.2", &start).unwrap();
+    f.r.ops.crash.set(Some(TaskPhase::BackedUp));
+    let t = run(2, 0, "1.0.2", &start).unwrap().unwrap();
+    assert_eq!(t.phase, TaskPhase::Committed);
+    f.r.ops.crash.set(None);
+    assert!(run(3, 1, "1.0.3", &start).is_err());
+    f.check(2);
+    f.run(Repair).unwrap();
+    f.run(Rollback).unwrap();
+    f.check(1);
 }

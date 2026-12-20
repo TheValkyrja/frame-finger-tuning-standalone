@@ -3,11 +3,9 @@ mod frames;
 mod linux;
 mod service;
 mod storage;
-use frame_pairing_proto::{Identity, PairingGate, Server, ServerPairingStore};
 use frame_protocol::{
     ipc::{
-        PendingPairingView, RelayIpcRequest as Request, RelayIpcResponse as Response,
-        RelayStatusSnapshot, MAX_LINE_LEN,
+        RelayIpcRequest as Request, RelayIpcResponse as Response, RelayStatusSnapshot, MAX_LINE_LEN,
     },
     peer::*,
     stream::*,
@@ -92,6 +90,8 @@ pub fn direct_pair(home: &Path, mut input: impl Read, mut output: impl Write) ->
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Pair {
+        #[serde(default)]
+        paired_via: Option<PairedVia>,
         pc_name: String,
         peer_id: String,
     }
@@ -115,7 +115,11 @@ pub fn direct_pair(home: &Path, mut input: impl Read, mut output: impl Write) ->
     let device = store.device()?;
     let mut key = Zeroizing::new([0; 32]);
     SystemRandom::new().fill(&mut *key).map_err(|_| invalid())?;
-    store.commit(&pair.peer_id, &pair.pc_name, &key, PairedVia::UsbAdb, false)?;
+    let via = pair.paired_via.unwrap_or(PairedVia::UsbAdb);
+    if via == PairedVia::WirelessSas {
+        return Err(invalid());
+    }
+    store.issue(&pair.peer_id, &pair.pc_name, &mut key, via)?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(20000));
     serde_json::to_writer(
         &mut *bytes,
@@ -133,6 +137,21 @@ pub fn direct_pair(home: &Path, mut input: impl Read, mut output: impl Write) ->
         return Err(invalid());
     }
     output.write_all(&bytes)?;
+    output.flush()
+}
+/// Local-only compensation. No peer secrets or caller-provided paths in argv.
+pub fn revoke_local(home: &Path, mut input: impl Read, mut output: impl Write) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Revoke {
+        peer_id: String,
+    }
+    let req: Revoke = serde_json::from_slice(&line(&mut input)?).map_err(|_| invalid())?;
+    if !valid_peer_id(&req.peer_id) {
+        return Err(invalid());
+    }
+    Store::open(home)?.revoke(&req.peer_id)?;
+    output.write_all(b"{\"revoked\":true}\n")?;
     output.flush()
 }
 fn line(input: &mut impl Read) -> Result<Vec<u8>> {

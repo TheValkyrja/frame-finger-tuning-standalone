@@ -48,8 +48,7 @@ enum ConfirmAction {
 #[derive(Debug, Clone)]
 struct PendingUpdate {
     version: String,
-    download_url: String,
-    sha256: String,
+    candidate_id: String,
 }
 
 pub fn apply_theme_and_fonts(ctx: &egui::Context) {
@@ -245,6 +244,7 @@ impl ManagerApp {
         if self.action_rx.is_some() {
             return;
         }
+        self.pending_update=None;
         self.set_notice("正在检查更新…", AMBER);
         let (tx, rx) = mpsc::channel();
         let backend = self.backend.clone();
@@ -259,13 +259,14 @@ impl ManagerApp {
         if self.action_rx.is_some() {
             return;
         }
+        self.pending_update=None;
         self.set_notice(format!("正在下载并验签升级 v{}…", upd.version), AMBER);
         let (tx, rx) = mpsc::channel();
         let backend = self.backend.clone();
         let allow_interrupt = self.allow_stream_interrupt;
         self.action_rx = Some(rx);
         thread::spawn(move || {
-            let res = backend.install_remote_update(&upd.download_url, &upd.sha256, allow_interrupt);
+            let res = backend.install_update(&upd.candidate_id, allow_interrupt);
             let _ = tx.send(UiEvent::ActionDone(res));
         });
     }
@@ -306,14 +307,12 @@ impl ManagerApp {
                         }
                         UpdateCheckResult::Available {
                             version,
-                            download_url,
-                            sha256,
+                            candidate_id,
                         } => {
                             self.set_notice(format!("发现新版本 v{version}。"), GREEN);
                             self.pending_update = Some(PendingUpdate {
                                 version,
-                                download_url,
-                                sha256,
+                                candidate_id,
                             });
                         }
                         UpdateCheckResult::Unavailable(msg) => {

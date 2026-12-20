@@ -39,6 +39,16 @@ fn run() -> std::io::Result<serde_json::Value> {
                 opt.bundle = Some(PathBuf::from(args.next().ok_or_else(invalid)?))
             }
             "--allow-stream-interrupt" if action != Resume => opt.allow_stream_interrupt = true,
+            "--strict-seq" if !opt.strict_seq => opt.strict_seq = true,
+            "--expected-ver" if opt.expected_ver.is_none() => {
+                opt.expected_ver = Some(args.next().ok_or_else(invalid)?)
+            }
+            "--expected-bundle" if opt.expected_bundle.is_none() => {
+                opt.expected_bundle = Some(args.next().ok_or_else(invalid)?)
+            }
+            "--from-generation" if opt.from_generation.is_none() => {
+                opt.from_generation = Some(args.next().ok_or_else(invalid)?)
+            }
             "--allow-downgrade" if action == Install => opt.allow_downgrade = true,
             "--no-restart" if action == Install => opt.no_restart = true,
             _ => return Err(invalid()),

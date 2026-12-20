@@ -7,7 +7,7 @@ pub mod linux;
 mod ops;
 mod settings;
 use bundle::*;
-pub use bundle::{unpack, verify, Keys, Stage, RELEASE_KEYS};
+pub use bundle::{signed, unpack, verify, Keys, Stage, RELEASE_KEYS};
 use frame_protocol::{manifest::BundleManifest, task::*};
 use fsops::*;
 pub use ops::SystemOps;
@@ -35,6 +35,10 @@ fn require(test: bool, code: &str) -> Result<()> {
 }
 #[derive(Default)]
 pub struct Options {
+    pub expected_ver: Option<String>,
+    pub from_generation: Option<String>,
+    pub expected_bundle: Option<String>,
+    pub strict_seq: bool,
     pub bundle: Option<PathBuf>,
     pub allow_downgrade: bool,
     pub no_restart: bool,
@@ -129,8 +133,21 @@ impl<S: SystemOps> Runner<S> {
             None
         };
         let generations = self.generations()?;
+        // Authenticate the selected manifest without hashing all binaries on each poll.
+        let release = generations
+            .as_ref()
+            .map(|g| -> Result<_> {
+                let dir = self.gen(&g.current);
+                let bytes = limited(
+                    &dir.join(MANIFEST),
+                    frame_protocol::manifest::MAX_FILE_BYTES,
+                )?;
+                require(hash(&bytes) == g.current, "generation")?;
+                signed(&bytes, &limited(&dir.join(SIG), 64)?, self.keys)
+            })
+            .transpose()?;
         Ok(
-            json!({"installed":self.selected().is_some(),"generation":generations,"can_rollback":generations.as_ref().is_some_and(|g|g.previous.is_some()),"active":active,"tasks":tasks,
+            json!({"release_ver":release.as_ref().map(|m|&m.release_ver),"release_seq":release.as_ref().map(|m|m.release_seq),"installed":self.selected().is_some(),"generation":generations,"can_rollback":generations.as_ref().is_some_and(|g|g.previous.is_some()),"active":active,"tasks":tasks,
  "disabled":self.disabled(),"mode":fs::read_to_string(state.join("curl-mode.txt")).ok().and_then(|s|s.trim().parse::<u8>().ok()),
  "refs_pending":state.join("reference-pending").exists(),"driver_present":self.root.join(LIB).is_file(),
  "registered":self.ops.vrpathreg_find_driver(DRIVER)?,"steamvr_active":self.ops.systemctl_is_active(STEAM)?,
@@ -222,7 +239,22 @@ impl<S: SystemOps> Runner<S> {
                 self.manager.join(format!(".stage-{}", t.task_id)),
                 self.keys,
             )?;
-            if let Some(prev) = old {
+            if opt.strict_seq {
+                require(opt.expected_ver.as_ref() == Some(&m.release_ver), "version")?;
+                require(
+                    opt.expected_bundle.as_ref().is_none_or(|b| b == &id),
+                    "bundle_changed",
+                )?;
+                let prev = old.ok_or_else(|| err("generation"))?;
+                if id != prev.current {
+                    require(
+                        opt.from_generation.as_ref() == Some(&prev.current),
+                        "generation",
+                    )?;
+                    let current = self.checked_generation(&prev.current)?;
+                    require(m.release_seq > current.release_seq, "downgrade")?;
+                }
+            } else if let Some(prev) = old {
                 let current = self.checked_generation(&prev.current)?;
                 require(
                     opt.allow_downgrade || m.release_seq >= current.release_seq,
@@ -252,6 +284,21 @@ impl<S: SystemOps> Runner<S> {
         }
     }
     pub fn execute(&self, action: TaskAction, opt: Options) -> Result<Option<TaskRecord>> {
+        if opt.strict_seq
+            || opt.expected_ver.is_some()
+            || opt.from_generation.is_some()
+            || opt.expected_bundle.is_some()
+        {
+            require(
+                action == TaskAction::Install
+                    && opt.strict_seq
+                    && !opt.allow_downgrade
+                    && !opt.no_restart
+                    && opt.expected_ver.is_some()
+                    && opt.from_generation.as_ref().is_some_and(|g| valid(g, 64)),
+                "usage",
+            )?;
+        }
         self.check_paths()?;
         if action == TaskAction::Resume && !self.active().try_exists()? {
             return Ok(None);
@@ -298,6 +345,13 @@ impl<S: SystemOps> Runner<S> {
         self.phase(&mut t, TaskPhase::Init)?;
         let result = (|| -> Result<()> {
             let m = self.prepare(&mut t, &opt, old.as_ref())?;
+            if opt.strict_seq
+                && old
+                    .as_ref()
+                    .is_some_and(|g| g.current == t.source_bundle_id)
+            {
+                return self.commit(&mut t);
+            }
             self.phase(&mut t, TaskPhase::Verified)?;
             require(
                 t.allow_stream_interrupt || !self.ops.is_steam_link_streaming()?,

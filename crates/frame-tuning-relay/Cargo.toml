@@ -6,7 +6,6 @@ publish=false
 
 [dependencies]
 frame-protocol={path="../frame-protocol"}
-frame-pairing-proto={path="../frame-pairing-proto"}
 rustls={version="=0.23.48",default-features=false,features=["ring","std"]}
 ring="=0.17.14"
 rcgen={version="=0.13.2",default-features=false,features=["crypto","ring","pem"]}
