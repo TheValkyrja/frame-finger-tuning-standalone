@@ -109,6 +109,16 @@ impl SystemOps for Linux {
             _ => Err(err("service")),
         }
     }
+    fn systemctl_is_enabled(&self, u: &str) -> Result<bool> {
+        match run(
+            Command::new("systemctl").args(["--user", "is-enabled", "--quiet", u]),
+            10,
+        )? {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(err("service")),
+        }
+    }
     fn systemctl_start(&self, u: &str) -> Result<()> {
         system("start", u)
     }
