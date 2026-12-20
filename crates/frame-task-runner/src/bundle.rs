@@ -27,16 +27,28 @@ pub const DESKTOP: [&str; 2] = [
     "frame-finger-calibration.desktop",
 ];
 
-// Release engineering must provision these public slots before distribution.
-// An absent key is never replaced by data from the package or environment.
+// Provisioned Ed25519 release public keys (dual-slot rotation).
+// An absent or mismatched key is never replaced by data from the package or environment.
 #[derive(Clone, Copy)]
 pub struct Keys {
     pub primary: Option<[u8; 32]>,
     pub secondary: Option<[u8; 32]>,
 }
 pub const RELEASE_KEYS: Keys = Keys {
-    primary: None,
-    secondary: None,
+    // release-2026-primary (SHA-256: 41e5df8d271b5618dd2d11c4f1ad25b4f0210a9533d2ffa59e2656ae7e49c4ba)
+    primary: Some([
+        0xb0, 0x6a, 0x39, 0x9c, 0x67, 0x54, 0x42, 0x22,
+        0x2c, 0x72, 0x0a, 0xb7, 0xa4, 0x19, 0xf6, 0x87,
+        0xb9, 0xca, 0xb4, 0x37, 0xe3, 0x79, 0x1d, 0x84,
+        0x8c, 0x99, 0x27, 0x52, 0xa7, 0x79, 0x91, 0x93,
+    ]),
+    // release-2026-secondary (SHA-256: d4854dc75e75f53bfe2d1cd4fcc81da5b513d5dfbae4edf6ba7fd772309b88fd)
+    secondary: Some([
+        0x5f, 0x64, 0x0f, 0x53, 0x39, 0xc8, 0xe7, 0x3c,
+        0x68, 0x32, 0x64, 0x92, 0x60, 0xf9, 0x2d, 0x52,
+        0xc6, 0x23, 0x2b, 0x0f, 0x46, 0xcc, 0x28, 0x2f,
+        0x95, 0x7b, 0x9b, 0x30, 0x1e, 0x68, 0x0e, 0x49,
+    ]),
 };
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))

@@ -696,3 +696,13 @@ fn legacy_unit_migration_and_rollback() {
     assert!(!o.old_enabled.get() && !o.old_active.get());
     assert!(unit.exists());
 }
+#[test]
+fn release_keys_are_provisioned_and_distinct() {
+    let p = RELEASE_KEYS.primary.expect("primary release key provisioned");
+    let s = RELEASE_KEYS
+        .secondary
+        .expect("secondary release key provisioned");
+    assert_ne!(p, [0u8; 32]);
+    assert_ne!(s, [0u8; 32]);
+    assert_ne!(p, s);
+}
