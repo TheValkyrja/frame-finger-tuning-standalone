@@ -1,0 +1,44 @@
+name: Build ARM64 Manager
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  arm64-manager:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify host architecture
+        run: |
+          uname -a
+          test "$(uname -s):$(uname -m)" = "Linux:aarch64"
+      - name: Build ARM64 release manager binaries
+        run: |
+          cargo build --locked --release -p frame-task-runner -p frame-app -p frame-tuning-relay
+          strip --strip-unneeded \
+            target/release/frame-task-runner \
+            target/release/frame-app \
+            target/release/frame-tuning-relay
+          file target/release/frame-task-runner target/release/frame-app target/release/frame-tuning-relay
+      - name: Stage manager payload
+        run: |
+          mkdir -p dist/manager/systemd dist/manager/desktop
+          install -m 755 target/release/frame-task-runner dist/manager/frame-task-runner
+          install -m 755 target/release/frame-app dist/manager/frame-app
+          install -m 755 target/release/frame-tuning-relay dist/manager/frame-tuning-relay
+          install -m 644 packaging/frame/systemd/frame-task-runner.service dist/manager/systemd/frame-task-runner.service
+          install -m 644 packaging/frame/systemd/frame-tuning-relay.service dist/manager/systemd/frame-tuning-relay.service
+          install -m 644 packaging/frame/desktop/frame-finger-manager.desktop dist/manager/desktop/frame-finger-manager.desktop
+          install -m 644 packaging/frame/desktop/frame-finger-calibration.desktop dist/manager/desktop/frame-finger-calibration.desktop
+          sha256sum dist/manager/frame-task-runner dist/manager/frame-app dist/manager/frame-tuning-relay
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-arm64-manager
+          path: dist/manager
+          retention-days: 14
