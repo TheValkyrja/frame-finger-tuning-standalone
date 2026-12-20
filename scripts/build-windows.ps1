@@ -1,8 +1,14 @@
 [CmdletBinding()]
-param([string]$HeadsetPackage, [switch]$SkipTests)
+param([string]$HeadsetPackage, [switch]$SkipTests, [switch]$Legacy)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'build/windows'
+if (!$Legacy) {
+    if ($HeadsetPackage) { throw 'Standalone setup accepts signed headset bundles at deployment time. Use -Legacy only with the pre-FCS2 driver.' }
+    & (Join-Path $PSScriptRoot 'build-pc-setup.ps1') -SkipTests:$SkipTests
+    return
+}
+if (Test-Path -LiteralPath (Join-Path $root 'src/curl/pc_job.rs')) { throw 'FrameCurlAuto is incompatible with FCS2.' }
 $features = 'embedded-pc-payload'
 if ($HeadsetPackage) {
     $package = (Resolve-Path -LiteralPath $HeadsetPackage).Path
