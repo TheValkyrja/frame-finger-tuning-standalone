@@ -7,6 +7,7 @@ pub enum AdbError {
     InvalidInput(&'static str),
     AdbUnavailable,
     CommandFailed { step: &'static str, code: Option<i32> },
+    TaskRunnerRejected(String),
     OutputTooLarge,
     NotNativeFrameHost { reason: &'static str },
     BundleVerificationFailed(&'static str),
@@ -27,6 +28,9 @@ impl fmt::Display for AdbError {
                 Some(rc) => write!(f, "adb step '{step}' failed (rc={rc})"),
                 None => write!(f, "adb step '{step}' terminated unexpectedly"),
             },
+            Self::TaskRunnerRejected(code) => {
+                write!(f, "headset task runner rejected operation ({code})")
+            }
             Self::OutputTooLarge => write!(f, "adb command output exceeded safety bound"),
             Self::NotNativeFrameHost { reason } => {
                 write!(f, "target is not a native Steam Frame Linux host ({reason})")

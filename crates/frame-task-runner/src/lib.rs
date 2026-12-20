@@ -283,6 +283,22 @@ impl<S: SystemOps> Runner<S> {
             self.checked_generation(&t.source_bundle_id)
         }
     }
+    fn driver_unchanged(&self, t: &TaskRecord, m: &BundleManifest) -> Result<bool> {
+        if t.action != TaskAction::Upgrade {
+            return Ok(false);
+        }
+        if self.selected().as_deref() != Some(m.driver_release_id.as_str()) {
+            return Ok(false);
+        }
+        if !self.ops.vrpathreg_find_driver(DRIVER)? {
+            return Ok(false);
+        }
+        let live = self.root.join(LIB);
+        if !live.is_file() {
+            return Ok(false);
+        }
+        Ok(digest(&live)? == digest(&self.gen(&t.source_bundle_id).join("driver").join(SO))?)
+    }
     pub fn execute(&self, action: TaskAction, opt: Options) -> Result<Option<TaskRecord>> {
         if opt.strict_seq
             || opt.expected_ver.is_some()
@@ -357,16 +373,17 @@ impl<S: SystemOps> Runner<S> {
                 t.allow_stream_interrupt || !self.ops.is_steam_link_streaming()?,
                 "stream",
             )?;
-            self.snapshot(&t, &m, opt.no_restart)?;
+            let skip_restart = opt.no_restart || self.driver_unchanged(&t, &m)?;
+            self.snapshot(&t, &m, skip_restart)?;
             self.phase(&mut t, TaskPhase::BackedUp)?;
             self.switch(&t, &m)?;
             self.phase(&mut t, TaskPhase::Switched)?;
             self.phase(&mut t, TaskPhase::RestartingSteamvr)?;
-            if !opt.no_restart {
+            if !skip_restart {
                 self.ops.systemctl_restart(STEAM)?;
             }
             self.phase(&mut t, TaskPhase::Verifying)?;
-            self.verify_live(&t, &m, !opt.no_restart)?;
+            self.verify_live(&t, &m, !skip_restart)?;
             self.commit(&mut t)
         })();
         if let Err(e) = result {

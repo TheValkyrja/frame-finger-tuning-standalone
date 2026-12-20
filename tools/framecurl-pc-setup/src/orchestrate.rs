@@ -111,6 +111,27 @@ fn plan(
     Ok(Plan::Pair)
 }
 
+fn needs_steamvr_restart(target: &adb::Target, driver_release_id: &str) -> bool {
+    !(target.driver_present
+        && target.driver_registered
+        && target.driver_release_id.as_deref() == Some(driver_release_id))
+}
+
+fn map_deploy_error(err: &adb::AdbError) -> &'static str {
+    match err {
+        adb::AdbError::TaskRunnerRejected(code) if code == "stream" => {
+            "头显当前正在 Steam Link 串流中，已暂停更新以避免打断串流。请先退出串流后再重试。"
+        }
+        adb::AdbError::TaskRunnerRejected(code) if code == "busy" => {
+            "头显端正在执行另一项安装或维护任务，请稍后重试。"
+        }
+        adb::AdbError::TaskRunnerRejected(code) if code == "downgrade" => {
+            "目标安装包版本低于头显当前版本，已阻止降级。"
+        }
+        _ => "PC 已安装，头显部署未确认，请检查连接及头显任务记录。",
+    }
+}
+
 fn persist(save: impl FnOnce() -> bool, revoke: impl FnOnce() -> bool) -> Outcome {
     if save() {
         return Ok("双端已部署并完成配对。启动 SteamVR / Steam Link 即可使用。".into());
@@ -154,25 +175,73 @@ pub(super) fn run(f: &Form, tx: &Sender<Event>, retry: bool) -> Outcome {
         })?;
         let ticket = Ticket::new(&dir, &target.machine, bundle.id(), name, f.wireless, old);
         let action = plan(f, old, &target, bundle.id(), &ticket, retry)?;
+        let mut deferred_restart = false;
         let id = if let Plan::Resume(id) = action {
             step(0, StepState::Done, "跳过 PC 安装。");
             step(1, StepState::Done, "已核实之前提交的安装，跳过头显部署。");
             id
         } else {
+            if target.streaming {
+                return Err(
+                    "头显当前正在 Steam Link 串流中，已暂停更新以避免打断串流。请先退出串流后再重试。"
+                        .into(),
+                );
+            }
+            let no_restart = if needs_steamvr_restart(&target, bundle.driver_release_id()) {
+                step(1, StepState::Running, "等待确认是否重启头显 SteamVR…");
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                let _ = tx.send(Event::AskRestart(reply_tx));
+                let restart_now = reply_rx.recv().unwrap_or(false);
+                deferred_restart = !restart_now;
+                !restart_now
+            } else {
+                true
+            };
             step(0, StepState::Running, "正在安装或更新 PC 驱动与边车…");
             let msg =
                 install::install(base.clone()).inspect_err(|e| step(0, StepState::Failed, e))?;
             step(0, StepState::Done, msg);
-            step(1, StepState::Running, "正在部署已验签的头显安装包…");
+            step(
+                1,
+                StepState::Running,
+                if no_restart {
+                    "正在部署已验签的头显安装包（免重启 SteamVR）…"
+                } else {
+                    "正在部署已验签的头显安装包并重启头显 SteamVR…"
+                },
+            );
             bundle
-                .deploy(exec, Default::default(), &mut |_| {})
-                .map_err(|_| {
-                    step(1, StepState::Failed, "头显部署未确认。");
-                    "PC 已安装，头显部署未确认，请检查连接及头显任务记录。"
+                .deploy(
+                    exec,
+                    adb::DeployOptions {
+                        no_restart,
+                        ..Default::default()
+                    },
+                    &mut |_| {},
+                )
+                .map_err(|e| {
+                    let msg = map_deploy_error(&e);
+                    step(1, StepState::Failed, msg);
+                    msg
                 })?;
-            step(1, StepState::Done, "头显端部署已提交。");
+            step(
+                1,
+                StepState::Done,
+                if deferred_restart {
+                    "头显端已写入（未重启 SteamVR，下次重启生效）。"
+                } else {
+                    "头显端部署已提交。"
+                },
+            );
+            let deferred_suffix = if deferred_restart {
+                "（已跳过重启头显 SteamVR，新驱动将在下次重启 SteamVR 或头显后生效。）"
+            } else {
+                ""
+            };
             match action {
-                Plan::DeployOnly => return Ok("双端已更新，未更改配对。".into()),
+                Plan::DeployOnly => {
+                    return Ok(format!("双端已更新，未更改配对。{deferred_suffix}"));
+                }
                 Plan::Keep => {
                     if !adb::inspect(exec, existing.as_deref())
                         .is_ok_and(|t| t.machine == target.machine && t.owns_peer)
@@ -180,7 +249,7 @@ pub(super) fn run(f: &Form, tx: &Sender<Event>, retry: bool) -> Outcome {
                         return Err("双端已更新，但无法再确认原配对，请检查头显。".into());
                     }
                     step(2, StepState::Done, "保留原配对。");
-                    return Ok("双端已更新，已核实并保留原配对。".into());
+                    return Ok(format!("双端已更新，已核实并保留原配对。{deferred_suffix}"));
                 }
                 _ => {}
             }
@@ -208,6 +277,13 @@ pub(super) fn run(f: &Form, tx: &Sender<Event>, retry: bool) -> Outcome {
                     || store.save(&peer).is_ok(),
                     || adb::revoke_local(exec, &id).is_ok(),
                 )
+            })
+            .map(|msg| {
+                if deferred_restart {
+                    format!("{msg}（已跳过重启头显 SteamVR，新驱动将在下次重启 SteamVR 或头显后生效。）")
+                } else {
+                    msg
+                }
             });
         if result.is_ok() {
             let _ = fs::remove_file(ticket.path);
@@ -249,7 +325,30 @@ mod tests {
             machine: "frame".into(),
             installed: Some("bundle".into()),
             owns_peer: false,
+            driver_release_id: Some("a".repeat(64)),
+            driver_present: true,
+            driver_registered: true,
+            streaming: false,
         }
+    }
+    #[test]
+    fn steamvr_restart_decision_and_error_mapping() {
+        let rid = "a".repeat(64);
+        let mut t = target();
+        assert!(!needs_steamvr_restart(&t, &rid));
+        assert!(needs_steamvr_restart(&t, &"b".repeat(64)));
+        t.driver_registered = false;
+        assert!(needs_steamvr_restart(&t, &rid));
+        t.driver_registered = true;
+        t.driver_present = false;
+        assert!(needs_steamvr_restart(&t, &rid));
+
+        assert!(map_deploy_error(&adb::AdbError::TaskRunnerRejected("stream".into()))
+            .contains("串流"));
+        assert!(map_deploy_error(&adb::AdbError::TaskRunnerRejected("busy".into()))
+            .contains("另一项"));
+        assert!(map_deploy_error(&adb::AdbError::TaskRunnerRejected("downgrade".into()))
+            .contains("降级"));
     }
     #[test]
     fn other_device_requires_explicit_choice_before_install() {

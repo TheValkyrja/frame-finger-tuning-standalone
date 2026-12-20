@@ -93,6 +93,7 @@ struct PollSnapshot {
 enum Event {
     Step(usize, StepState, String),
     Discovered(Vec<String>),
+    AskRestart(mpsc::SyncSender<bool>),
     Done(Outcome),
 }
 
@@ -257,6 +258,7 @@ struct App {
     poll_rx: Option<Receiver<PollSnapshot>>,
     next_poll: Instant,
     action_rx: Option<Receiver<Event>>,
+    pending_restart: Option<mpsc::SyncSender<bool>>,
     steps: Option<[StepState; 3]>,
     confirm: Option<Confirm>,
     more_open: bool,
@@ -285,6 +287,7 @@ impl App {
             poll_rx: None,
             next_poll: Instant::now(),
             action_rx: None,
+            pending_restart: None,
             steps: None,
             confirm: None,
             more_open: false,
@@ -366,7 +369,12 @@ impl App {
                         }
                         self.candidates = choices;
                     }
+                    Ok(Event::AskRestart(reply)) => {
+                        self.pending_restart = Some(reply);
+                        self.notice = Some(("需要重启头显 SteamVR，请在弹窗中确认。".into(), AMBER));
+                    }
                     Ok(Event::Done(res)) => {
+                        self.pending_restart = None;
                         match res {
                             Ok(msg) => {
                                 if self.steps.is_some() {
@@ -383,6 +391,7 @@ impl App {
                         break;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
+                        self.pending_restart = None;
                         self.notice = Some(("操作异常中断。".into(), RED));
                         self.action_rx = None;
                         self.next_poll = Instant::now();
@@ -671,6 +680,50 @@ impl eframe::App for App {
             }
           });
         });
+
+        if self.pending_restart.is_some() {
+            let mut decision = None;
+            egui::Window::new("需要重启头显 SteamVR")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .default_width(440.0)
+                .max_width(440.0)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(PANEL)
+                        .stroke(Stroke::new(1.5_f32, AMBER))
+                        .corner_radius(12.0)
+                        .inner_margin(16),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("本次部署包含头显驱动变更或首次安装，需要重启头显端 SteamVR 才能立即生效。")
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new("重启 SteamVR 时头显画面会短暂黑屏并重新加载（不会重启头显系统）。\n如果点「取消」，本次更新仍会写入，驱动将在你下次自然重启 SteamVR 或头显后自动生效。")
+                            .size(13.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|h| {
+                        if btn(h, "确认并重启 SteamVR", 195.0, 38.0, true, false, true) {
+                            decision = Some(true);
+                        }
+                        if btn(h, "取消（下次重启生效）", 195.0, 38.0, false, false, true) {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            if let Some(allow_restart) = decision {
+                if let Some(reply) = self.pending_restart.take() {
+                    let _ = reply.send(allow_restart);
+                }
+            }
+        }
     }
 }
 

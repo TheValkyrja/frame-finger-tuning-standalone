@@ -78,6 +78,25 @@ impl Snapshot {
         Ok(snapshot)
     }
 }
+fn parse_runner_error(output: &[u8]) -> Option<String> {
+    for line in std::str::from_utf8(output).ok()?.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(code) = v["error"].as_str().filter(|c| {
+                !c.is_empty()
+                    && c.len() <= 48
+                    && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }) {
+                return Some(code.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn map_verify_err(err: &io::Error) -> AdbError {
     let reason = match err.to_string().as_str() {
         "signature" => "signature",
@@ -140,6 +159,9 @@ impl VerifiedBundle {
     }
     pub fn id(&self) -> &str {
         &self.bundle_id
+    }
+    pub fn driver_release_id(&self) -> &str {
+        &self.manifest.driver_release_id
     }
     pub fn deploy(
         &self,
@@ -234,12 +256,15 @@ impl VerifiedBundle {
                 flags.push_str(" --no-restart");
             }
 
+            let err_file = format!("{remote_dir}/runner.err");
             let exec_cmd = if host.runner_installed {
-                format!("exec \"{remote_runner}\" install --bundle \"{remote_archive}\"{flags}")
+                format!(
+                    "\"{remote_runner}\" install --bundle \"{remote_archive}\"{flags} 2>\"{err_file}\"; rc=$?; if [ \"$rc\" -ne 0 ]; then cat \"{err_file}\" 2>/dev/null; fi; exit \"$rc\""
+                )
             } else {
                 format!(
-                "chmod 0700 \"{remote_runner}\" && exec \"{remote_runner}\" install --bundle \"{remote_archive}\"{flags}"
-            )
+                    "chmod 0700 \"{remote_runner}\" && (\"{remote_runner}\" install --bundle \"{remote_archive}\"{flags} 2>\"{err_file}\"; rc=$?; if [ \"$rc\" -ne 0 ]; then cat \"{err_file}\" 2>/dev/null; fi; exit \"$rc\")"
+                )
             };
 
             on_progress("running_task_runner");
@@ -250,6 +275,9 @@ impl VerifiedBundle {
             })?;
 
             if rc != Some(0) {
+                if let Some(code) = parse_runner_error(&output) {
+                    return Err(AdbError::TaskRunnerRejected(code));
+                }
                 return Err(AdbError::CommandFailed {
                     step: "task_runner_install",
                     code: rc,
@@ -261,7 +289,7 @@ impl VerifiedBundle {
         })();
 
         // Best-effort cleanup of remote temp directory regardless of install outcome.
-        let cleanup_cmd = format!("rm -f -- {remote_dir}/FrameFingerTuning-ARM64.tar.gz {remote_dir}/frame-task-runner && rmdir -- {remote_dir}");
+        let cleanup_cmd = format!("rm -f -- {remote_dir}/FrameFingerTuning-ARM64.tar.gz {remote_dir}/frame-task-runner {remote_dir}/runner.err && rmdir -- {remote_dir}");
         let _ = exec.run(&cleanup_cmd, None, 256);
 
         let task_id = deploy_outcome?;

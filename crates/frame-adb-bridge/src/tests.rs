@@ -533,3 +533,33 @@ fn transport_binding_and_local_pairing_never_put_peer_fields_in_argv() {
         revoke_local(&transport, ID).unwrap();
     }
 }
+
+#[test]
+fn runner_rejection_surfaces_stream_error_code() {
+    let tmp = std::env::temp_dir().join(format!(
+        "frame-adb-stream-err-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let (archive, keys, archive_sha) = build_signed_bundle(&tmp, false);
+    let exec = MockExec {
+        runner_exit: Some(1),
+        receipt: r#"{"error":"stream"}"#.into(),
+        ..Default::default()
+    };
+    *exec.remote_sha_override.lock().unwrap() = Some(archive_sha);
+
+    let err = deploy_bundle(
+        &exec,
+        "SF2026USB001",
+        &archive,
+        keys,
+        DeployOptions::default(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err, AdbError::TaskRunnerRejected("stream".into()));
+    let _ = fs::remove_dir_all(&tmp);
+}

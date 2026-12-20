@@ -20,6 +20,8 @@ struct Mock {
     crash: Cell<Option<TaskPhase>>,
     fail: Cell<u8>,
     panel_expected: Cell<Option<bool>>,
+    steamvr_restarts: Cell<u32>,
+    relay_restarts: Cell<u32>,
 }
 impl SystemOps for Mock {
     fn checkpoint(&self, p: TaskPhase) {
@@ -40,7 +42,12 @@ impl SystemOps for Mock {
         }
         Ok(())
     }
-    fn systemctl_restart(&self, _: &str) -> Result<()> {
+    fn systemctl_restart(&self, u: &str) -> Result<()> {
+        if u == STEAM {
+            self.steamvr_restarts.set(self.steamvr_restarts.get() + 1);
+        } else if u == UNITS[1] {
+            self.relay_restarts.set(self.relay_restarts.get() + 1);
+        }
         Ok(())
     }
     fn systemctl_enable(&self, u: &str) -> Result<()> {
@@ -743,4 +750,88 @@ fn signed_online_update_binds_start_version_and_sequence() {
     f.run(Repair).unwrap();
     f.run(Rollback).unwrap();
     f.check(1);
+}
+#[test]
+fn manager_only_upgrade_skips_steamvr_restart_while_restarting_relay() {
+    let f = Test::new();
+    // 1. Initial install restarts SteamVR once and restarts relay once.
+    f.install(1, false).unwrap();
+    assert_eq!(f.r.ops.steamvr_restarts.get(), 1);
+    assert_eq!(f.r.ops.relay_restarts.get(), 1);
+
+    // 2. Build a v2 bundle whose driver/ payload is byte-identical to v1 while manager/ changes.
+    let mut files = BTreeMap::new();
+    let mut inner = BTreeMap::new();
+    for name in DRIVER_FILES {
+        let data = match name {
+            "launch-frame-release.py" => {
+                format!("FRAME_FINGER_PROJECT = '{PROJECT}'\n").into_bytes()
+            }
+            _ => vec![1],
+        };
+        inner.insert(name, hash(&data));
+        files.insert(format!("driver/{name}"), data);
+    }
+    let payload = serde_json::to_vec(&inner).unwrap();
+    let rid = canonical_driver_release_id(&payload).unwrap();
+    files.insert("driver/payload.json".into(), payload);
+    files.insert("driver/install.sh".into(), b"outer only".to_vec());
+    for n in ["frame-app", "frame-task-runner", "frame-tuning-relay"] {
+        files.insert(format!("manager/{n}"), vec![2]);
+    }
+    for n in UNITS {
+        files.insert(format!("manager/systemd/{n}"), vec![2]);
+    }
+    for n in DESKTOP {
+        files.insert(
+            format!("manager/desktop/{n}"),
+            b"# Frame Finger\nExec=__EXEC_PATH__".to_vec(),
+        );
+    }
+    let m = BundleManifest {
+        schema_ver: 1,
+        project: PROJECT.into(),
+        release_ver: "1.0.2".into(),
+        release_seq: 2,
+        arch: "aarch64".into(),
+        driver_release_id: rid,
+        total_bytes: files.values().map(|b| b.len() as u64).sum(),
+        key_id: TRUSTED_KEY_IDS[0].into(),
+        files: files
+            .iter()
+            .map(|(n, b)| {
+                (
+                    n.clone(),
+                    BundleFileEntry {
+                        sha256: hash(b),
+                        size: b.len() as u64,
+                        mode: 0o755,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&m).unwrap();
+    let sig = f.keys[0].sign(&bytes);
+    let mut entries = vec![
+        (MANIFEST.into(), bytes, b'0'),
+        (SIG.into(), sig.as_ref().to_vec(), b'0'),
+    ];
+    entries.extend(files.into_iter().map(|(n, b)| (n, b, b'0')));
+    let path = f.pack(entries);
+    f.r.execute(
+        Install,
+        Options {
+            bundle: Some(path),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(f.r.ops.steamvr_restarts.get(), 1);
+    assert_eq!(f.r.ops.relay_restarts.get(), 2);
+
+    // 3. A driver-changing upgrade (v3) MUST restart SteamVR again.
+    f.install(3, false).unwrap();
+    assert_eq!(f.r.ops.steamvr_restarts.get(), 2);
+    assert_eq!(f.r.ops.relay_restarts.get(), 3);
 }

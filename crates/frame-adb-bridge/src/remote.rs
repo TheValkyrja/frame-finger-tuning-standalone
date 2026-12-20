@@ -73,6 +73,10 @@ pub struct Target {
     pub machine: String,
     pub owns_peer: bool,
     pub installed: Option<String>,
+    pub driver_release_id: Option<String>,
+    pub driver_present: bool,
+    pub driver_registered: bool,
+    pub streaming: bool,
 }
 const IDENTITY: &str = r#"python3 -B -c '
 import base64, hashlib, json, os, pathlib, subprocess, sys
@@ -80,10 +84,24 @@ if os.getuid()==0 or subprocess.run(["systemctl","--user","show-environment"],st
     sys.exit(2)
 home=pathlib.Path.home()
 root=home/".local/share/framecurl-auto"
+rel=home/".local/share/frame-finger-release"
 machine=pathlib.Path("/etc/machine-id").read_text().strip()
 if len(machine)!=32 or not all(c in "0123456789abcdef" for c in machine):
     sys.exit(3)
-result={"machine":hashlib.sha256(("frame-device-v1:"+machine).encode()).hexdigest()}
+result={
+    "machine":hashlib.sha256(("frame-device-v1:"+machine).encode()).hexdigest(),
+    "driver_present":(rel/"frame_finger_correction/bin/linuxarm64/driver_frame_finger_correction.so").is_file(),
+    "driver_registered":False,
+    "streaming":False,
+}
+try:
+    result["driver_registered"]=subprocess.run(["/opt/steamvr/bin/linuxarm64/vrpathreg","finddriver","frame_finger_correction"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+except OSError:
+    pass
+try:
+    result["streaming"]=subprocess.run(["pgrep","-u",str(os.getuid()),"-x","vrlinkrunthread"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+except OSError:
+    pass
 peer=json.loads(sys.stdin.readline())["peer"]
 if peer and len(peer)==32 and all(c in "0123456789abcdef" for c in peer):
     cert=root/"leaf.pem"
@@ -92,9 +110,16 @@ if peer and len(peer)==32 and all(c in "0123456789abcdef" for c in peer):
         der=base64.b64decode("".join(l for l in cert.read_text().splitlines() if not l.startswith("-----")),validate=True)
         result["cert"]=hashlib.sha256(der).hexdigest()
         result["binding"]=hashlib.sha256(key.read_bytes()).hexdigest()
-manifest=home/".local/share/frame-finger-release/manager/current/bundle-manifest.json"
+manifest=rel/"manager/current/bundle-manifest.json"
 if manifest.is_file():
-    result["installed"]=hashlib.sha256(manifest.read_bytes()).hexdigest()
+    raw=manifest.read_bytes()
+    result["installed"]=hashlib.sha256(raw).hexdigest()
+    try:
+        rid=json.loads(raw).get("driver_release_id")
+        if isinstance(rid,str) and len(rid)==64:
+            result["driver_release_id"]=rid
+    except Exception:
+        pass
 print(json.dumps(result))
 '"#;
 pub fn inspect(exec: &dyn Remote, existing: Option<&PeerConfigV2>) -> Result<Target> {
@@ -121,5 +146,12 @@ pub fn inspect(exec: &dyn Remote, existing: Option<&PeerConfigV2>) -> Result<Tar
         machine: machine.into(),
         owns_peer,
         installed: v["installed"].as_str().map(str::to_owned),
+        driver_release_id: v["driver_release_id"]
+            .as_str()
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned),
+        driver_present: v["driver_present"].as_bool().unwrap_or(false),
+        driver_registered: v["driver_registered"].as_bool().unwrap_or(false),
+        streaming: v["streaming"].as_bool().unwrap_or(false),
     })
 }
