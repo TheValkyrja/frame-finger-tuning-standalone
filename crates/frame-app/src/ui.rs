@@ -2,7 +2,7 @@
 use crate::{
     backend::{AppSnapshot, Backend, RunnerAction},
     state::{
-        build_telemetry_view, derive_local_health, format_sas_grouped, paired_via_label,
+        aged_view, derive_local_health, format_sas_grouped, paired_via_label,
         rollback_availability, should_show_pc_card, LocalHealth, RollbackAvailability,
         TelemetryView,
     },
@@ -251,13 +251,13 @@ impl ManagerApp {
 
     fn drain_events(&mut self) {
         if let Some(rx) = self.poll_rx.as_ref() {
-            if let Ok(UiEvent::Polled(snap)) = rx.try_recv() {
+            match rx.try_recv(){Err(mpsc::TryRecvError::Disconnected)=>{self.poll_rx=None;self.snapshot=None;},Ok(UiEvent::Polled(snap))=>{
                 if snap.relay.as_ref().is_none_or(|r| !r.pairing_open) {
                     self.pairing_port = None;
                 }
                 self.snapshot = Some(Arc::from(*snap));
                 self.poll_rx = None;
-            }
+            },_=>{}}
         }
         if let Some(rx) = self.action_rx.as_ref() {
             if let Ok(UiEvent::ActionDone {
@@ -398,7 +398,7 @@ impl ManagerApp {
                     if let Some(name) = &r.pc_name {
                         u.label(RichText::new(format!("当前连接电脑：{name}")).color(TEXT));
                     }
-                    match build_telemetry_view(r) {
+                    match aged_view(r,snap.sampled.elapsed()) {
                         TelemetryView::NoStream => {}
                         TelemetryView::Stale { age_ms } => {
                             let age_text = age_ms

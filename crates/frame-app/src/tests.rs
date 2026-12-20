@@ -178,3 +178,10 @@ fn rollback_availability_and_sas_formatting() {
         }
     );
 }
+#[test]
+fn fresh_driver_overrides_old_pending_but_not_disable(){
+ let mut r=installed_runner();r.refs_pending=true;
+ let c=CurlRuntimeStatus::parse("linked=true live=true refs_ready=true mode=13",true);
+ assert_eq!(derive_local_health(&r,Some(&c)),LocalHealth::Active);
+ r.disabled=true;assert_eq!(derive_local_health(&r,Some(&c)),LocalHealth::NativeFallback);
+}

@@ -13,6 +13,7 @@ use std::{
 };
 
 pub struct AppSnapshot {
+    pub sampled: std::time::Instant,
     pub runner_reachable: bool,
     pub runner: RunnerStatus,
     pub curl: Option<CurlRuntimeStatus>,
@@ -81,7 +82,11 @@ impl FrameBackend {
         let runner_bin = home.join(".local/share/frame-finger-release/manager/current/frame-task-runner");
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/run/user/1000"));
+            .unwrap_or_else(||{
+ #[cfg(unix)]{use std::os::unix::fs::MetadataExt;
+ if let Ok(m)=fs::metadata("/proc/self"){return PathBuf::from(format!("/run/user/{}",m.uid()));}}
+ home.join(".missing-runtime")
+ });
         let relay_socket = runtime_dir.join(frame_protocol::ipc::SOCKET_NAME);
         Self {
             home,
@@ -105,46 +110,53 @@ impl FrameBackend {
     }
 
     fn query_runner_status(&self) -> Option<RunnerStatus> {
-        let out = Command::new(&self.runner_bin)
+        use std::io::Read;
+        let mut child = Command::new(&self.runner_bin)
             .arg("status")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        serde_json::from_slice(&out.stdout).ok()
+            .stdout(Stdio::piped()).spawn().ok()?;
+ let reader=child.stdout.take()?;
+ let (tx,rx)=std::sync::mpsc::sync_channel(1);
+ std::thread::spawn(move||{
+ let mut buf=Vec::new();
+ let result=reader.take(4_194_305).read_to_end(&mut buf).ok().filter(|n|*n<=4_194_304).map(|_|buf);
+ let _=tx.send(result);
+ });
+ let deadline=std::time::Instant::now()+Duration::from_millis(800);
+ let output=rx.recv_timeout(Duration::from_millis(800)).ok().flatten();
+ while output.is_some() && std::time::Instant::now()<deadline{
+ match child.try_wait(){
+ Ok(Some(exit)) if exit.success()=>return serde_json::from_slice(output.as_deref()?).ok(),
+ Ok(Some(_))=>return None,
+ Ok(None)=>std::thread::sleep(Duration::from_millis(5)),
+ Err(_)=>break
+ }
+ }
+ let _=child.kill();let _=child.wait();None
     }
 }
 
 #[cfg(unix)]
 fn send_unix_ipc(socket_path: &Path, req: &RelayIpcRequest) -> io::Result<RelayIpcResponse> {
     use frame_protocol::ipc::{MAX_LINE_LEN, REQUEST_TIMEOUT_MS};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{Read,Write};
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(socket_path)?;
-    let timeout = Some(Duration::from_millis(REQUEST_TIMEOUT_MS));
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
-
-    let wire = req
-        .encode_line()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid_ipc_request"))?;
-    stream.write_all(&wire)?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut buf = Vec::new();
-    let n = reader.read_until(b'\n', &mut buf)?;
-    if n == 0 || buf.len() > MAX_LINE_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid_ipc_response_len",
-        ));
-    }
-    RelayIpcResponse::decode_line(&buf)
+    let deadline=std::time::Instant::now()+Duration::from_millis(REQUEST_TIMEOUT_MS);
+ let left=||deadline.checked_duration_since(std::time::Instant::now()).ok_or(io::ErrorKind::TimedOut);
+ stream.set_write_timeout(Some(left()?))?;
+ stream.write_all(&req.encode_line().map_err(|_|io::ErrorKind::InvalidInput)?)?;
+ let mut buf=[0;MAX_LINE_LEN];let mut n=0;
+ while n<buf.len(){
+ stream.set_read_timeout(Some(left()?))?;
+ let size=stream.read(&mut buf[n..])?;
+ if size==0{break}
+ n+=size;if buf[n-size..n].contains(&b'\n'){break}
+ }
+ left()?;
+ RelayIpcResponse::decode_line(&buf[..n])
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid_ipc_response"))
 }
 
@@ -177,12 +189,10 @@ fn friendly_runner_error(stderr: &[u8]) -> String {
 impl Backend for FrameBackend {
     fn poll_snapshot(&self) -> AppSnapshot {
         let curl = self.read_curl_status();
-        let (runner_reachable, runner) = match self.query_runner_status() {
-            Some(s) => (true, s),
-            None => (false, RunnerStatus::default()),
-        };
-
-        let mut relay_reachable = false;
+        std::thread::scope(|scope|{
+ let query=scope.spawn(||self.query_runner_status());
+ let sampled=std::time::Instant::now();
+ let mut relay_reachable = false;
         let mut relay = None;
         let mut peers = Vec::new();
 
@@ -198,15 +208,19 @@ impl Backend for FrameBackend {
             }
         }
 
-        AppSnapshot {
-            runner_reachable,
+        let status=query.join().ok().flatten();
+ let runner_reachable=status.is_some();
+ let runner=status.unwrap_or_default();
+ AppSnapshot {
+ sampled,
+ runner_reachable,
             runner,
             curl,
             relay_reachable,
             relay,
             peers,
         }
-    }
+    })}
 
     fn run_task(&self, action: RunnerAction) -> Result<String, String> {
         let mut cmd = Command::new(&self.runner_bin);

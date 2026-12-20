@@ -124,7 +124,7 @@ pub fn derive_local_health(
     if runner.disabled {
         return LocalHealth::NativeFallback;
     }
-    if runner.refs_pending || curl.is_some_and(|c| c.fresh && !c.refs_ready) {
+    if curl.filter(|c| c.fresh && c.linked).map_or(runner.refs_pending,|c|!c.refs_ready) {
         return LocalHealth::RefsPending;
     }
     if let Some(c) = curl {
@@ -266,4 +266,11 @@ pub fn build_telemetry_view(snapshot: &RelayStatusSnapshot) -> TelemetryView {
             t.steamvr_ver.clone()
         },
     }
+}
+pub fn aged_view(snapshot:&RelayStatusSnapshot,elapsed:std::time::Duration)->TelemetryView{
+ let age_ms=snapshot.telemetry_age_ms.map(|age|age.saturating_add(elapsed.as_millis() as u64));
+ if snapshot.streaming && age_ms.is_none_or(|age|age>frame_protocol::stream::TELEMETRY_STALE_MS){
+ return TelemetryView::Stale{age_ms}
+ }
+ build_telemetry_view(snapshot)
 }
