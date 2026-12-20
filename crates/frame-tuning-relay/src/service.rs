@@ -20,24 +20,11 @@ struct Live {
     active: Option<Active>,
     paused: bool,
 }
-// A5 holds the gate lock through the durable peer commit. Keep status
-// independent of that lock and of slow storage, including during fsync.
-#[derive(Default)]
-struct Preview {
-    closed: std::sync::atomic::AtomicBool,
-    prompt: Mutex<Option<frame_pairing_proto::Prompt>>,
-}
-#[derive(Clone)]
-struct Window {
-    preview: Arc<Preview>,
-    gate: Arc<PairingGate>,
-    until: Instant,
-}
 pub struct Relay {
     store: Store,
     device: Device,
     pub(super) host: Arc<dyn Host>,
-    window: Mutex<Option<Window>>,
+
     live: Mutex<Live>,
     admission: Mutex<()>,
     workers: Arc<AtomicUsize>,
@@ -66,80 +53,13 @@ impl Relay {
             device: store.open_device(true)?,
             store,
             host,
-            window: Mutex::default(),
+
             live: Mutex::default(),
             admission: Mutex::new(()),
             workers: Arc::default(),
         }))
     }
-    fn open(self: &Arc<Self>, ttl: u32, replace: bool) -> Result<u16> {
-        let mut window = self.window.lock().map_err(|_| invalid())?;
-        if window
-            .as_ref()
-            .is_some_and(|w| !w.preview.closed.load(Ordering::Acquire) && Instant::now() < w.until)
-        {
-            return Err(invalid());
-        }
-        let listen = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        listen.set_nonblocking(true)?;
-        let port = listen.local_addr()?.port();
-        let gate = Arc::new(PairingGate::default());
-        let duration = Duration::from_secs(ttl.clamp(1, 600).into());
-        gate.open(duration, replace).map_err(|_| invalid())?;
-        let preview = Arc::new(Preview::default());
-        let w = Window {
-            preview: preview.clone(),
-            gate: gate.clone(),
-            until: Instant::now() + duration,
-        };
-        let relay = self.clone();
-        thread::Builder::new().spawn(move || {
-            let attempts = Arc::new(AtomicUsize::new(0));
-            while gate.is_open() {
-                let prompt = gate.pending();
-                if let Ok(mut slot) = preview.prompt.lock() {
-                    *slot = prompt;
-                }
-                match listen.accept() {
-                    Ok((socket, _)) => {
-                        let g = gate.clone();
-                        let r = relay.clone();
-                        worker(&attempts, move || {
-                            let _ = Server {
-                                identity: &r.device.identity,
-                                gate: &g,
-                                store: &r.store,
-                                frame_name: "Steam Frame",
-                                hostname: &r.device.hostname,
-                                stream_port: r.device.port,
-                            }
-                            .accept(socket);
-                        });
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(_) => break,
-                }
-            }
-            preview.closed.store(true, Ordering::Release);
-            let _ = gate.close();
-        })?;
-        *window = Some(w);
-        Ok(port)
-    }
     fn status(&self) -> Result<RelayStatusSnapshot> {
-        let window = self.window.lock().map_err(|_| invalid())?;
-        let w = window
-            .as_ref()
-            .filter(|w| Instant::now() < w.until && !w.preview.closed.load(Ordering::Acquire));
-        let pending = w
-            .and_then(|w| w.preview.prompt.lock().ok()?.clone())
-            .map(|p| PendingPairingView {
-                session_id: p.session_id,
-                pc_name: p.pc_name,
-                sas: p.sas,
-            });
         let live = self.live.lock().map_err(|_| invalid())?;
         let a = live.active.as_ref();
         let mut snapshot = RelayStatusSnapshot {
@@ -147,14 +67,9 @@ impl Relay {
             peer_id: a.map(|a| a.id.clone()),
             pc_name: a.map(|a| a.name.clone()),
             paused: live.paused,
-            pairing_open: w.is_some(),
-            remaining_secs: w.map_or(0, |w| {
-                w.until
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .div_ceil(1000) as u32
-            }),
-            pending,
+            pairing_open: false,
+            remaining_secs: 0,
+            pending: None,
             telemetry: None,
             telemetry_age_ms: None,
             telemetry_stale: true,
@@ -182,31 +97,12 @@ impl Relay {
                     peers: self.store.peers()?,
                 })
             }
-            Request::OpenPairing {
-                ttl_secs,
-                allow_replace,
-            } => {
-                return Ok(Response::PairingOpened {
-                    port: self.open(ttl_secs, allow_replace)?,
+            Request::OpenPairing { .. } | Request::ConfirmPairing { .. } => {
+                return Ok(Response::Error {
+                    code: "disabled".into(),
                 })
             }
-            Request::ClosePairing => {
-                let closing = self.window.lock().map_err(|_| invalid())?.clone();
-                if let Some(w) = closing {
-                    w.preview.closed.store(true, Ordering::Release);
-                    w.gate.close().map_err(|_| invalid())?;
-                }
-            }
-            Request::ConfirmPairing { session_id, accept } => {
-                let w = self
-                    .window
-                    .lock()
-                    .map_err(|_| invalid())?
-                    .clone()
-                    .ok_or_else(invalid)?;
-                w.gate.confirm(&session_id, accept).map_err(|_| invalid())?;
-                *w.preview.prompt.lock().map_err(|_| invalid())? = None;
-            }
+            Request::ClosePairing => {}
             Request::SetPaused { paused } => {
                 let mut l = self.live.lock().map_err(|_| invalid())?;
                 if l.paused != paused {

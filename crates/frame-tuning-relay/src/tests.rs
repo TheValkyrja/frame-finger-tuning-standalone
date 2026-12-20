@@ -121,55 +121,59 @@ fn usb_reuses_identity_and_refuses_silent_overwrite() {
     assert_eq!(v["cert_der"], serde_json::json!(d.der));
     let key: [u8; 32] = serde_json::from_value(v["key"].clone()).unwrap();
     assert_eq!(store.authenticated(ID, &key).unwrap(), "My PC");
-    assert!(direct_pair(&home.0, input.as_bytes(), io::sink()).is_err());
+    let mut again = Vec::new();
+    direct_pair(&home.0, input.as_bytes(), &mut again).unwrap();
+    assert!(again == out);
+    assert!(direct_pair(
+        &home.0,
+        input.replace("My PC", "Other").as_bytes(),
+        io::sink()
+    )
+    .is_err());
     assert!(store.authenticated(ID, &key).is_ok());
 }
 #[test]
-fn wireless_without_link() {
-    struct Pc;
-    impl frame_pairing_proto::ClientPairingCallbacks for Pc {
-        fn confirm_sas(&self, _: &str, sas: &str) -> bool {
-            !sas.is_empty()
-        }
-        fn persist_peer(&self, c: PeerConfigV2) -> frame_pairing_proto::PairResult<()> {
-            assert_eq!(c.id, ID);
-            Ok(())
-        }
-    }
+fn retired_sas_never_listens_and_historical_peers_survive() {
     let home = Home::new();
     let r = Relay::new(&home.0, Arc::new(Stub::default())).unwrap();
-    let mut l = None;
-    r.listen(&mut l).unwrap();
-    assert!(l.is_none());
-    let Response::PairingOpened { port } = r.request(Request::OpenPairing {
-        ttl_secs: u32::MAX,
-        allow_replace: false,
-    }) else {
-        panic!()
-    };
-    assert!(status(&r).remaining_secs <= 600);
-    let t = thread::spawn(move || {
-        frame_pairing_proto::pair(
-            TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap(),
-            ID,
-            "Test PC",
-            &Pc,
-        )
-    });
-    wait(|| status(&r).pending.is_some());
-    assert!(matches!(
-        r.request(Request::ConfirmPairing {
-            session_id: status(&r).pending.unwrap().session_id,
-            accept: true
-        }),
-        Response::Ok
-    ));
-    t.join().unwrap().unwrap();
-    wait(|| !status(&r).pairing_open);
-    assert_eq!(
-        Store::open(&home.0).unwrap().peers().unwrap()[0].pc_name,
-        "Test PC"
+    let store = Store::open(&home.0).unwrap();
+    store
+        .commit(ID, "existing", &[7; 32], PairedVia::WirelessSas, false)
+        .unwrap();
+    for req in [
+        Request::OpenPairing {
+            ttl_secs: 120,
+            allow_replace: true,
+        },
+        Request::ConfirmPairing {
+            session_id: ID.into(),
+            accept: true,
+        },
+    ] {
+        assert!(matches!(r.request(req),Response::Error{code} if code=="disabled"));
+        assert!(matches!(r.request(Request::ClosePairing), Response::Ok));
+    }
+    let st = status(&r);
+    assert!(!st.pairing_open && st.pending.is_none() && st.remaining_secs == 0);
+    let other = "ab".repeat(16);
+    let req = format!(
+        "{}\n",
+        serde_json::json!({"peer_id":other,"pc_name":"PC","paired_via":"legacy_ssh"})
     );
+    let mut first = Vec::new();
+    let mut retry = Vec::new();
+    direct_pair(&home.0, req.as_bytes(), &mut first).unwrap();
+    direct_pair(&home.0, req.as_bytes(), &mut retry).unwrap();
+    assert!(first == retry);
+    let peers = store.peers().unwrap();
+    assert_eq!(peers.len(), 2);
+    assert!(peers.iter().any(|e| e.peer_id == other
+        && e.paired_via == PairedVia::LegacySsh
+        && e.protocol_ver == 2));
+    let revoke = format!("{}\n", serde_json::json!({"peer_id":other}));
+    revoke_local(&home.0, revoke.as_bytes(), io::sink()).unwrap();
+    assert_eq!(store.peers().unwrap().len(), 1);
+    assert!(store.authenticated(ID, &[7; 32]).is_ok());
 }
 type Client = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 #[allow(deprecated)]

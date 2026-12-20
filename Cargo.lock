@@ -1046,9 +1046,17 @@ name = "frame-app"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "flate2",
+ "frame-http",
  "frame-protocol",
+ "frame-task-runner",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "url",
 ]
 
 [[package]]
@@ -1065,6 +1073,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
 ]
+
+[[package]]
+name = "frame-http"
+version = "0.1.0"
 
 [[package]]
 name = "frame-pairing-proto"
@@ -1114,7 +1126,6 @@ dependencies = [
 name = "frame-tuning-relay"
 version = "0.1.0"
 dependencies = [
- "frame-pairing-proto",
  "frame-protocol",
  "libc",
  "rcgen",

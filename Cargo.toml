@@ -7,6 +7,7 @@ members = [
     "crates/frame-pc-cleanup",
     "crates/frame-tuning-relay",
     "crates/frame-app",
+    "crates/frame-http",
     "crates/frame-adb-bridge",
     "crates/framecurl-link-daemon",
 ]

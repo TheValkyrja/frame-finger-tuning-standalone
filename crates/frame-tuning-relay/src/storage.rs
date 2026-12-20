@@ -8,7 +8,6 @@ use subtle::ConstantTimeEq;
 
 pub struct Device {
     _lease: Option<File>,
-    pub identity: Identity,
     pub tls: Arc<ServerConfig>,
     pub der: Vec<u8>,
     pub port: u16,
@@ -202,6 +201,44 @@ impl Store {
     pub fn revoke(&self, id: &str) -> Result<()> {
         self.change(id, None, true)
     }
+    // Keep lookup and creation under the same store lock. A retry may
+    // recover this operation only, never replace a different peer.
+    pub fn issue(&self, id: &str, name: &str, key: &mut [u8; 32], via: PairedVia) -> Result<()> {
+        if !valid_peer_id(id) {
+            return Err(invalid());
+        }
+        let _lock = self.lock()?;
+        let path = self.0.join("pairs").join(id);
+        if path.try_exists()? {
+            private(&path, 0o600)?;
+            if !self.list()?.iter().any(|e| {
+                e.peer_id == id && e.pc_name == name && e.paired_via == via && e.protocol_ver == 2
+            }) {
+                return Err(invalid());
+            }
+            let mut f = File::open(path)?;
+            f.read_exact(key)?;
+            if f.read(&mut [0; 1])? != 0 {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        self.change_locked(
+            id,
+            Some((
+                HeadsetPeerEntry {
+                    peer_id: id.into(),
+                    pc_name: name.into(),
+                    paired_via: via,
+                    created_unix_ms: clock_ms(),
+                    protocol_ver: 2,
+                },
+                key,
+            )),
+            false,
+        )
+    }
+    #[cfg(test)]
     pub fn commit(
         &self,
         id: &str,
@@ -235,6 +272,14 @@ impl Store {
             return Err(invalid());
         }
         let _lock = self.lock()?;
+        self.change_locked(id, new, replace)
+    }
+    fn change_locked(
+        &self,
+        id: &str,
+        new: Option<(HeadsetPeerEntry, &[u8; 32])>,
+        replace: bool,
+    ) -> Result<()> {
         let path = self.0.join("pairs").join(id);
         let journal = self.0.join(".pending");
         let backup = self.0.join(".old-key");
@@ -344,7 +389,6 @@ impl Store {
         }
         let leaf = CertificateDer::from_pem_file(cert).map_err(|_| invalid())?;
         let key = PrivateKeyDer::from_pem_file(key).map_err(|_| invalid())?;
-        let identity = Identity::new(leaf.clone(), key.clone_key()).map_err(|_| invalid())?;
         let der = leaf.to_vec();
         let mut tls = ServerConfig::builder_with_provider(provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -367,33 +411,10 @@ impl Store {
         }
         Ok(Device {
             _lease: serving.then_some(lease),
-            identity,
             tls: tls.into(),
             der,
             port,
             hostname,
         })
-    }
-}
-impl ServerPairingStore for Store {
-    fn contains(&self, id: &str) -> frame_pairing_proto::PairResult<bool> {
-        if !valid_peer_id(id) {
-            return Err("invalid");
-        }
-        self.0
-            .join("pairs")
-            .join(id)
-            .try_exists()
-            .map_err(|_| "store")
-    }
-    fn commit_peer(
-        &self,
-        id: &str,
-        pc: &str,
-        key: &[u8; 32],
-        replace: bool,
-    ) -> frame_pairing_proto::PairResult<()> {
-        self.commit(id, pc, key, PairedVia::WirelessSas, replace)
-            .map_err(|_| "store")
     }
 }

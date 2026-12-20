@@ -78,28 +78,6 @@ impl Snapshot {
         Ok(snapshot)
     }
 }
-#[derive(serde::Deserialize)]
-struct Receipt {
-    schema_ver: u32,
-    task_id: String,
-    source_bundle_id: String,
-    action: frame_protocol::task::TaskAction,
-    status: frame_protocol::task::TaskStatus,
-    phase: frame_protocol::task::TaskPhase,
-    error_code: Option<String>,
-}
-fn committed(line: &str, id: &str) -> Option<String> {
-    use frame_protocol::task::{TaskAction, TaskPhase, TaskStatus};
-    let r: Receipt = serde_json::from_str(line).ok()?;
-    (r.schema_ver == 1
-        && matches!(r.action, TaskAction::Install | TaskAction::Upgrade)
-        && r.source_bundle_id == id
-        && r.error_code.is_none()
-        && r.phase == TaskPhase::Committed
-        && r.status == TaskStatus::Succeeded
-        && frame_protocol::peer::valid_peer_id(&r.task_id))
-    .then_some(r.task_id)
-}
 fn map_verify_err(err: &io::Error) -> AdbError {
     let reason = match err.to_string().as_str() {
         "signature" => "signature",
@@ -227,9 +205,10 @@ pub fn deploy_bundle(
         };
 
         on_progress("running_task_runner");
-        let mut last_task_id = None;
+        let mut output = Vec::new();
         let rc = exec.run_streaming(&["-t", &id, "shell", "-T", &exec_cmd], &mut |line| {
-            last_task_id = committed(line, &bundle_id);
+            output.extend_from_slice(line.as_bytes());
+            output.push(b'\n');
         })?;
 
         if rc != Some(0) {
@@ -238,7 +217,7 @@ pub fn deploy_bundle(
                 code: rc,
             });
         }
-        last_task_id
+        frame_protocol::task::TaskReceipt::committed(rc, &output, &bundle_id)
             .map(Some)
             .ok_or(AdbError::InvalidInput("uncommitted_task"))
     })();

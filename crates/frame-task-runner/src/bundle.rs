@@ -59,7 +59,7 @@ pub fn digest(p: &Path) -> Result<String> {
     std::io::copy(&mut f, &mut h)?;
     Ok(format!("{:x}", h.finalize()))
 }
-fn signed(bytes: &[u8], sig: &[u8], keys: Keys) -> Result<BundleManifest> {
+pub fn signed(bytes: &[u8], sig: &[u8], keys: Keys) -> Result<BundleManifest> {
     let m = BundleManifest::from_json_bytes(bytes).map_err(|_| err("manifest"))?;
     let pk = match m.key_id.as_str() {
         "release-2026-primary" => keys.primary,

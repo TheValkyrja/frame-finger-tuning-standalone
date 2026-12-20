@@ -68,8 +68,7 @@ pub enum UpdateCheckResult {
     },
     Available {
         version: String,
-        download_url: String,
-        sha256: String,
+        candidate_id: String,
     },
     Unavailable(String),
 }
@@ -79,22 +78,11 @@ pub trait Backend: Send + Sync {
     fn run_task(&self, action: RunnerAction) -> Result<String, String>;
     fn relay_request(&self, req: RelayIpcRequest) -> Result<RelayIpcResponse, String>;
     fn launch_vr_calibration(&self) -> Result<(), String>;
-    fn check_update(&self) -> UpdateCheckResult {
-        UpdateCheckResult::Unavailable(
-            "在线检查更新接口已预留，当前可在「更多维护」选择本地签名包升级。".into(),
-        )
-    }
-    fn install_remote_update(
-        &self,
-        _url: &str,
-        _sha256: &str,
-        _allow_stream_interrupt: bool,
-    ) -> Result<String, String> {
-        Err("在线下载更新待后端接入，请在「更多维护」使用本地安装包。".into())
-    }
+    fn check_update(&self)->UpdateCheckResult;
+ fn install_update(&self,candidate_id:&str,allow_stream_interrupt:bool)->Result<String,String>;
 }
-
 pub struct FrameBackend {
+    updates:crate::update::Updates,
     home: PathBuf,
     runner_bin: PathBuf,
     relay_socket: PathBuf,
@@ -124,6 +112,7 @@ impl FrameBackend {
             home,
             runner_bin,
             relay_socket,
+            updates:Default::default(),
         }
     }
 
@@ -154,7 +143,7 @@ impl FrameBackend {
     }
 }
 
-fn runner_output(cmd: &mut Command, budget: Duration) -> io::Result<std::process::Output> {
+pub(crate) fn runner_output(cmd: &mut Command, budget: Duration) -> io::Result<std::process::Output> {
     use std::io::Read;
     use std::time::Instant;
     let deadline = Instant::now() + budget;
@@ -311,6 +300,9 @@ fn friendly_runner_error(stderr: &[u8]) -> String {
 }
 
 impl Backend for FrameBackend {
+ fn check_update(&self)->UpdateCheckResult{self.updates.check(self.query_runner_status())}
+ fn install_update(&self,id:&str,allow:bool)->Result<String,String>{self.updates.install(id,self.query_runner_status(),&self.runner_bin,allow)}
+
     fn poll_snapshot(&self) -> AppSnapshot {
         let curl = self.read_curl_status();
         std::thread::scope(|scope| {
