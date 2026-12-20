@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 /// Constant read-only probe script to distinguish native Steam Frame Linux ARM64
 /// hosts from the Lepton Android container or arbitrary Linux devices.
-const PROBE_SCRIPT: &str = concat!(
+pub(crate) const PROBE_SCRIPT: &str = concat!(
     "printf 'os=%s\\n' \"$(uname -s 2>/dev/null || true)\";",
     "printf 'arch=%s\\n' \"$(uname -m 2>/dev/null || true)\";",
     "printf 'uid=%s\\n' \"$(id -u 2>/dev/null || true)\";",

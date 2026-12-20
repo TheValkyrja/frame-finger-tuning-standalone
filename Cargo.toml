@@ -9,6 +9,7 @@ members = [
     "crates/frame-app",
     "crates/frame-http",
     "crates/frame-adb-bridge",
+    "crates/frame-devkit-bridge",
     "crates/framecurl-link-daemon",
 ]
 resolver = "2"

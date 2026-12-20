@@ -106,7 +106,47 @@ pub fn direct_pair_usb(
         });
     }
 
-    let trimmed = std::str::from_utf8(&out.stdout)
+    parse_reply(&out.stdout, &peer_id, PairedVia::UsbAdb)
+}
+
+const PAIR:&str="exec \"$HOME/.local/share/frame-finger-release/manager/current/frame-tuning-relay\" direct-pair-local";
+const REVOKE:&str="exec \"$HOME/.local/share/frame-finger-release/manager/current/frame-tuning-relay\" revoke-local";
+pub fn pair_local(
+    exec: &dyn crate::Remote,
+    id: &str,
+    name: &str,
+) -> Result<Zeroizing<PeerConfigV2>> {
+    if !valid_peer_id(id) || !valid_pc_name(name) {
+        return Err(AdbError::InvalidInput("peer"));
+    }
+    let via = exec.via();
+    let request = Zeroizing::new(format!(
+        "{}\n",
+        serde_json::json!({"peer_id":id,"pc_name":name,"paired_via":via})
+    ));
+    let out = exec.run(PAIR, Some(request.as_bytes()), MAX_PAIR_RESPONSE_BYTES)?;
+    if out.exit_code != Some(0) {
+        return Err(AdbError::CommandFailed {
+            step: "pair",
+            code: out.exit_code,
+        });
+    }
+    parse_reply(&out.stdout, id, via)
+}
+pub fn revoke_local(exec: &dyn crate::Remote, id: &str) -> Result<()> {
+    if !valid_peer_id(id) {
+        return Err(AdbError::InvalidInput("peer"));
+    }
+    let request = format!("{}\n", serde_json::json!({"peer_id":id}));
+    let out = exec.run(REVOKE, Some(request.as_bytes()), 128)?;
+    if out.exit_code == Some(0) && out.stdout.as_slice() == b"{\"revoked\":true}\n" {
+        Ok(())
+    } else {
+        Err(AdbError::InvalidPairingResponse)
+    }
+}
+fn parse_reply(bytes: &[u8], peer_id: &str, via: PairedVia) -> Result<Zeroizing<PeerConfigV2>> {
+    let trimmed = std::str::from_utf8(bytes)
         .map_err(|_| AdbError::InvalidPairingResponse)?
         .trim();
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
@@ -115,7 +155,7 @@ pub fn direct_pair_usb(
 
     let mut resp: DirectPairResponse =
         serde_json::from_str(trimmed).map_err(|_| AdbError::InvalidPairingResponse)?;
-    if resp.id != *peer_id {
+    if resp.id != peer_id {
         return Err(AdbError::InvalidPairingResponse);
     }
 
@@ -128,7 +168,7 @@ pub fn direct_pair_usb(
         hostname: resp.hostname.take().filter(|h| !h.is_empty()),
         host_cache: None,
         protocol_hint: ProtocolHint::Fca2,
-        paired_via: PairedVia::UsbAdb,
+        paired_via: via,
     });
     peer.validate()?;
     Ok(peer)
