@@ -50,6 +50,7 @@ unsafe fn table<'a, T>(p: P) -> &'a T {
 use std::net::UdpSocket;
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetModuleHandleExW(flags: u32, addr: *const u16, module: *mut P) -> i32;
     fn VirtualProtect(p: P, size: usize, access: u32, previous: *mut u32) -> i32;
     fn VirtualQuery(p: P, info: *mut Page, len: usize) -> usize;
     fn GetModuleHandleW(name: *const u16) -> P;
@@ -215,11 +216,26 @@ unsafe fn connect(api: &Input005, attach: bool) -> bool {
         PREV.store(previous, Release);
     }
     let mut unused = 0;
-    if VirtualProtect(slot, 8, old, &mut unused) == 0 {
-        if ok {
+    complete_slot(field, saved, next, attach, ok, || {
+        VirtualProtect(slot, 8, old, &mut unused) != 0
+    })
+}
+
+fn complete_slot(
+    field: &AtomicUsize,
+    saved: usize,
+    next: usize,
+    attach: bool,
+    ok: bool,
+    mut protect: impl FnMut() -> bool,
+) -> bool {
+    if !protect() {
+        // Failed attachment must be undone. A successful detach must NEVER
+        // reinstall a callback into a DLL that is about to be unloaded.
+        if attach && ok {
             let _ = field.compare_exchange(next, saved, AcqRel, Acquire);
         }
-        VirtualProtect(slot, 8, old, &mut unused);
+        let _ = protect();
         return false;
     }
     ok && field.load(Acquire) == next
@@ -378,6 +394,10 @@ unsafe fn detach(api: &Input005) {
         *p.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     if !connect(api, false) {
+        // A foreign hook may still chain into pose(). Retain its code for
+        // this vrserver lifetime, even if SteamVR unloads its own reference.
+        let mut module = ptr::null_mut();
+        let _ = GetModuleHandleExW(0x4 | 0x1, pose as *const () as *const u16, &mut module);
         RESTORE_FAILED.store(true, Release);
     }
 }
@@ -497,4 +517,20 @@ mod session_tests {
         assert_eq!(IDS[0].load(Acquire), 64);
         assert_eq!(fake.update_skeleton.load(Acquire), 7);
     }
+}
+#[test]
+fn protection_failure_does_not_reinstall_hook() {
+    for attach in [false, true] {
+        let slot = AtomicUsize::new(2);
+        let mut calls = 0;
+        assert!(!complete_slot(&slot, 1, 2, attach, true, || {
+            calls += 1;
+            calls == 2
+        }));
+        assert_eq!(calls, 2);
+        assert_eq!(slot.load(Acquire), if attach { 1 } else { 2 });
+    }
+    let foreign = AtomicUsize::new(3);
+    assert!(!complete_slot(&foreign, 1, 2, true, true, || false));
+    assert_eq!(foreign.load(Acquire), 3);
 }
