@@ -718,6 +718,7 @@ name = "framecurl-pc-setup"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "flate2",
  "frame-adb-bridge",
  "frame-pairing-proto",
  "frame-pc-cleanup",
@@ -726,6 +727,8 @@ dependencies = [
  "framecurl-link-daemon",
  "ring",
  "serde_json",
+ "sha2",
+ "tar",
  "zeroize",
 ]
 

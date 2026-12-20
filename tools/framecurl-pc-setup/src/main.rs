@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod adb_bundle;
 mod install;
 use eframe::egui;
 use frame_adb_bridge::{self as adb, ProcessAdbExecutor};
@@ -77,10 +78,7 @@ fn run(action: Action, f: Form, tx: &Sender<Event>) -> Outcome {
     let adb = if matches!(action, Action::Wireless) {
         None
     } else {
-        let path = PathBuf::from(f.adb.trim());
-        if !path.is_absolute() || !path.is_file() {
-            return Err("请填写可信 adb.exe 的完整路径。");
-        }
+        let path = adb_bundle::resolve_adb(&base, &f.adb)?;
         Some(ProcessAdbExecutor::new(path))
     };
     if let Some(exe) = &adb {
@@ -282,8 +280,15 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.heading("USB 直配与部署");
+                if adb_bundle::has_embedded_adb() {
+                    ui.label("ADB：已内置 Google 官方版本（插上 USB 线即可直接刷新使用，无需额外下载）。");
+                }
                 ui.horizontal(|ui| {
-                    ui.label("adb.exe");
+                    ui.label(if adb_bundle::has_embedded_adb() {
+                        "自定义 adb（可选）"
+                    } else {
+                        "adb.exe"
+                    });
                     if ui.text_edit_singleline(&mut self.form.adb).changed() {
                         self.form.serial.clear();
                         self.devices.clear();
@@ -321,12 +326,16 @@ impl eframe::App for App {
 }
 fn main() -> eframe::Result<()> {
     if env::args_os().nth(1).is_some_and(|s| s == "--check") {
-        std::process::exit(if install::ready() { 0 } else { 1 })
+        std::process::exit(if install::ready() && adb_bundle::verify_embedded_adb() {
+            0
+        } else {
+            1
+        })
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([580., 590.])
-            .with_min_inner_size([550., 565.]),
+            .with_inner_size([600., 640.])
+            .with_min_inner_size([560., 600.]),
         ..Default::default()
     };
     eframe::run_native(
@@ -349,6 +358,14 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.set_fonts(fonts);
             let mut app = App::default();
             app.form.name = env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+            if let Ok(exe) = env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let bundle = dir.join("FrameFingerTuning-ARM64.tar.gz");
+                    if bundle.is_file() {
+                        app.form.archive = bundle.to_string_lossy().into_owned();
+                    }
+                }
+            }
             Ok(Box::new(app))
         }),
     )
