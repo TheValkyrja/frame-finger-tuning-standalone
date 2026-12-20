@@ -141,12 +141,14 @@ fn telemetry_view_marks_stale_over_1500ms_and_keeps_rates_separate() {
         other => panic!("expected Live telemetry, got {other:?}"),
     }
 
+    assert!(matches!(
+        aged_view(&snap, std::time::Duration::from_secs(2)),
+        TelemetryView::Stale { .. }
+    ));
     snap.set_telemetry(Some((sample, 1600)));
     assert_eq!(
         build_telemetry_view(&snap),
-        TelemetryView::Stale {
-            age_ms: Some(1600)
-        }
+        TelemetryView::Stale { age_ms: Some(1600) }
     );
 }
 
@@ -179,9 +181,14 @@ fn rollback_availability_and_sas_formatting() {
     );
 }
 #[test]
-fn fresh_driver_overrides_old_pending_but_not_disable(){
- let mut r=installed_runner();r.refs_pending=true;
- let c=CurlRuntimeStatus::parse("linked=true live=true refs_ready=true mode=13",true);
- assert_eq!(derive_local_health(&r,Some(&c)),LocalHealth::Active);
- r.disabled=true;assert_eq!(derive_local_health(&r,Some(&c)),LocalHealth::NativeFallback);
+fn fresh_driver_overrides_old_pending_but_not_disable() {
+    let mut r = installed_runner();
+    r.refs_pending = true;
+    let c = CurlRuntimeStatus::parse("linked=true live=true refs_ready=true mode=13", true);
+    assert_eq!(derive_local_health(&r, Some(&c)), LocalHealth::Active);
+    r.disabled = true;
+    assert_eq!(
+        derive_local_health(&r, Some(&c)),
+        LocalHealth::NativeFallback
+    );
 }

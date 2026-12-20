@@ -251,13 +251,20 @@ impl ManagerApp {
 
     fn drain_events(&mut self) {
         if let Some(rx) = self.poll_rx.as_ref() {
-            match rx.try_recv(){Err(mpsc::TryRecvError::Disconnected)=>{self.poll_rx=None;self.snapshot=None;},Ok(UiEvent::Polled(snap))=>{
-                if snap.relay.as_ref().is_none_or(|r| !r.pairing_open) {
-                    self.pairing_port = None;
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.poll_rx = None;
+                    self.snapshot = None;
                 }
-                self.snapshot = Some(Arc::from(*snap));
-                self.poll_rx = None;
-            },_=>{}}
+                Ok(UiEvent::Polled(snap)) => {
+                    if snap.relay.as_ref().is_none_or(|r| !r.pairing_open) {
+                        self.pairing_port = None;
+                    }
+                    self.snapshot = Some(Arc::from(*snap));
+                    self.poll_rx = None;
+                }
+                _ => {}
+            }
         }
         if let Some(rx) = self.action_rx.as_ref() {
             if let Ok(UiEvent::ActionDone {
@@ -276,6 +283,7 @@ impl ManagerApp {
                 }
                 self.action_rx = None;
                 self.confirm = None;
+                self.poll_rx = None;
                 self.next_poll = Instant::now();
             }
         }
@@ -327,9 +335,11 @@ impl ManagerApp {
             u.label(RichText::new(health.summary()).size(15.0).color(TEXT));
             if !snap.runner_reachable {
                 u.label(
-                    RichText::new("未检测到本机 frame-task-runner，请先完成独立安装或检查组件路径。")
-                        .size(14.0)
-                        .color(AMBER),
+                    RichText::new(
+                        "未检测到本机 frame-task-runner，请先完成独立安装或检查组件路径。",
+                    )
+                    .size(14.0)
+                    .color(AMBER),
                 );
             }
 
@@ -337,7 +347,11 @@ impl ManagerApp {
                 let smooth = c
                     .smoothing
                     .map_or_else(|| "默认".into(), |v| format!("{v}%"));
-                let input_mode = if c.native4 { "四指原生 + 拇指电容" } else { "五指电容" };
+                let input_mode = if c.native4 {
+                    "四指原生 + 拇指电容"
+                } else {
+                    "五指电容"
+                };
                 u.label(
                     RichText::new(format!(
                         "输入源：{input_mode}  ·  平滑：{smooth}  ·  模式值：{}",
@@ -398,11 +412,13 @@ impl ManagerApp {
                     if let Some(name) = &r.pc_name {
                         u.label(RichText::new(format!("当前连接电脑：{name}")).color(TEXT));
                     }
-                    match aged_view(r,snap.sampled.elapsed()) {
+                    match aged_view(r, snap.sampled.elapsed()) {
                         TelemetryView::NoStream => {}
                         TelemetryView::Stale { age_ms } => {
-                            let age_text = age_ms
-                                .map_or_else(|| "> 1.5 s".into(), |ms| format!("{:.1} s", ms as f32 / 1000.0));
+                            let age_text = age_ms.map_or_else(
+                                || "> 1.5 s".into(),
+                                |ms| format!("{:.1} s", ms as f32 / 1000.0),
+                            );
                             u.label(
                                 RichText::new(format!(
                                     "遥测超时（{age_text}）· PC 状态未知，暂不显示陈旧频率。"
@@ -459,13 +475,25 @@ impl ManagerApp {
                 u.add_space(6.0);
                 u.horizontal_wrapped(|h| {
                     if paused {
-                        if action_btn(h, "恢复 PC 同步", 150.0, true, !busy && snap.relay_reachable) {
+                        if action_btn(
+                            h,
+                            "恢复 PC 同步",
+                            150.0,
+                            true,
+                            !busy && snap.relay_reachable,
+                        ) {
                             self.start_relay_action(
                                 RelayIpcRequest::SetPaused { paused: false },
                                 "已恢复 PC 手骨同步。",
                             );
                         }
-                    } else if action_btn(h, "暂停 PC 同步", 150.0, false, !busy && snap.relay_reachable) {
+                    } else if action_btn(
+                        h,
+                        "暂停 PC 同步",
+                        150.0,
+                        false,
+                        !busy && snap.relay_reachable,
+                    ) {
                         self.start_relay_action(
                             RelayIpcRequest::SetPaused { paused: true },
                             "已暂停 PC 同步并清空电脑端旧手骨。",
@@ -480,9 +508,11 @@ impl ManagerApp {
             card(ui, |u| {
                 u.horizontal(|h| {
                     h.label(
-                        RichText::new("纯一体机模式就绪。如需同步手骨到 PCVR，可随时添加配对电脑。")
-                            .size(14.0)
-                            .color(MUTED),
+                        RichText::new(
+                            "纯一体机模式就绪。如需同步手骨到 PCVR，可随时添加配对电脑。",
+                        )
+                        .size(14.0)
+                        .color(MUTED),
                     );
                     if action_btn(h, "连接电脑（无线配对）", 190.0, false, true) {
                         self.tab = Tab::PcPairing;
@@ -498,7 +528,11 @@ impl ManagerApp {
         };
 
         card(ui, |u| {
-            u.label(RichText::new("无线配对（无需 SSH · 独立于 Steam Link）").size(18.0).strong());
+            u.label(
+                RichText::new("无线配对（无需 SSH · 独立于 Steam Link）")
+                    .size(18.0)
+                    .strong(),
+            );
             u.label(
                 RichText::new("开启限时配对窗口后，在电脑端发起连接并核对双方显示的 6 位安全码。")
                     .size(14.0)
@@ -607,7 +641,11 @@ impl ManagerApp {
                         );
                         let confirm_key = ConfirmAction::RevokePeer(peer.peer_id.clone());
                         let armed = self.confirm.as_ref() == Some(&confirm_key);
-                        let label = if armed { "确认吊销并断连" } else { "吊销" };
+                        let label = if armed {
+                            "确认吊销并断连"
+                        } else {
+                            "吊销"
+                        };
                         if action_btn(h, label, 140.0, armed, !busy && snap.relay_reachable) {
                             if armed {
                                 self.start_relay_action(
@@ -632,7 +670,11 @@ impl ManagerApp {
         };
 
         card(ui, |u| {
-            u.label(RichText::new("离线安装 / 升级（验签分层包）").size(17.0).strong());
+            u.label(
+                RichText::new("离线安装 / 升级（验签分层包）")
+                    .size(17.0)
+                    .strong(),
+            );
             u.horizontal(|h| {
                 h.label("安装包路径：");
                 h.add(
@@ -642,7 +684,10 @@ impl ManagerApp {
                 );
             });
             u.horizontal(|h| {
-                h.checkbox(&mut self.allow_stream_interrupt, "允许中断当前 Steam Link 串流");
+                h.checkbox(
+                    &mut self.allow_stream_interrupt,
+                    "允许中断当前 Steam Link 串流",
+                );
                 h.checkbox(&mut self.allow_downgrade, "允许降级到更低版本");
             });
             let can_install = !busy && !self.bundle_input.trim().is_empty();
@@ -656,14 +701,26 @@ impl ManagerApp {
         });
 
         card(ui, |u| {
-            u.label(RichText::new("离线维护、双轨回退与卸载").size(17.0).strong());
             u.label(
-                RichText::new("删除下载包后仍可离线启用、禁用、修复、回退上一稳定版或卸载（保留十指校准）。")
-                    .size(14.0)
-                    .color(MUTED),
+                RichText::new("离线维护、双轨回退与卸载")
+                    .size(17.0)
+                    .strong(),
+            );
+            u.label(
+                RichText::new(
+                    "删除下载包后仍可离线启用、禁用、修复、回退上一稳定版或卸载（保留十指校准）。",
+                )
+                .size(14.0)
+                .color(MUTED),
             );
             u.horizontal_wrapped(|h| {
-                if action_btn(h, "修复本地安装", 150.0, false, !busy && snap.runner.installed) {
+                if action_btn(
+                    h,
+                    "修复本地安装",
+                    150.0,
+                    false,
+                    !busy && snap.runner.installed,
+                ) {
                     self.start_runner_action(RunnerAction::Repair {
                         allow_stream_interrupt: self.allow_stream_interrupt,
                     });
@@ -695,7 +752,11 @@ impl ManagerApp {
 
                 if snap.runner.installed {
                     let armed = self.confirm == Some(ConfirmAction::Uninstall);
-                    let text = if armed { "确认卸载（保留校准）" } else { "卸载插件" };
+                    let text = if armed {
+                        "确认卸载（保留校准）"
+                    } else {
+                        "卸载插件"
+                    };
                     if action_btn(h, text, 180.0, armed, !busy) {
                         if armed {
                             self.start_runner_action(RunnerAction::Uninstall {

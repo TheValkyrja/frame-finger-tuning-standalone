@@ -114,17 +114,17 @@ pub struct RunnerStatus {
     pub streaming: bool,
 }
 
-pub fn derive_local_health(
-    runner: &RunnerStatus,
-    curl: Option<&CurlRuntimeStatus>,
-) -> LocalHealth {
+pub fn derive_local_health(runner: &RunnerStatus, curl: Option<&CurlRuntimeStatus>) -> LocalHealth {
     if !runner.installed || !runner.registered || !runner.driver_present || !runner.steamvr_active {
         return LocalHealth::NotLoaded;
     }
     if runner.disabled {
         return LocalHealth::NativeFallback;
     }
-    if curl.filter(|c| c.fresh && c.linked).map_or(runner.refs_pending,|c|!c.refs_ready) {
+    if curl
+        .filter(|c| c.fresh && c.linked)
+        .map_or(runner.refs_pending, |c| !c.refs_ready)
+    {
         return LocalHealth::RefsPending;
     }
     if let Some(c) = curl {
@@ -148,8 +148,7 @@ pub fn should_show_pc_card(
     peers: &[HeadsetPeerEntry],
     relay: Option<&RelayStatusSnapshot>,
 ) -> bool {
-    !peers.is_empty()
-        || relay.is_some_and(|r| r.streaming || r.pairing_open || r.pending.is_some())
+    !peers.is_empty() || relay.is_some_and(|r| r.streaming || r.pairing_open || r.pending.is_some())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,7 +218,9 @@ pub fn driver_state_label(state: DriverState) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TelemetryView {
     NoStream,
-    Stale { age_ms: Option<u64> },
+    Stale {
+        age_ms: Option<u64>,
+    },
     Live {
         driver_label: &'static str,
         input_hz: String,
@@ -267,10 +268,14 @@ pub fn build_telemetry_view(snapshot: &RelayStatusSnapshot) -> TelemetryView {
         },
     }
 }
-pub fn aged_view(snapshot:&RelayStatusSnapshot,elapsed:std::time::Duration)->TelemetryView{
- let age_ms=snapshot.telemetry_age_ms.map(|age|age.saturating_add(elapsed.as_millis() as u64));
- if snapshot.streaming && age_ms.is_none_or(|age|age>frame_protocol::stream::TELEMETRY_STALE_MS){
- return TelemetryView::Stale{age_ms}
- }
- build_telemetry_view(snapshot)
+pub fn aged_view(snapshot: &RelayStatusSnapshot, elapsed: std::time::Duration) -> TelemetryView {
+    let age_ms = snapshot
+        .telemetry_age_ms
+        .map(|age| age.saturating_add(elapsed.as_millis() as u64));
+    if snapshot.streaming
+        && age_ms.is_none_or(|age| age > frame_protocol::stream::TELEMETRY_STALE_MS)
+    {
+        return TelemetryView::Stale { age_ms };
+    }
+    build_telemetry_view(snapshot)
 }
