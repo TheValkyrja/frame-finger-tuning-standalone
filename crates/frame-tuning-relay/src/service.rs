@@ -63,7 +63,7 @@ impl Relay {
     pub fn new(home: &Path, host: Arc<dyn Host>) -> Result<Arc<Self>> {
         let store = Store::open(home)?;
         Ok(Arc::new(Self {
-            device: store.device()?,
+            device: store.open_device(true)?,
             store,
             host,
             window: Mutex::default(),

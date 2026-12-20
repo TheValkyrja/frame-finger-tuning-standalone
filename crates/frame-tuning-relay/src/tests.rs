@@ -302,3 +302,52 @@ fn controls_partial_telemetry_staleness_revoke() {
         .and_then(|_| old.read_exact(&mut [0; 16]))
         .is_err());
 }
+#[test]
+fn usb_requires_matching_live_identity() {
+    let home = Home::new();
+    let relay = Relay::new(&home.0, Arc::new(Stub::default())).unwrap();
+    assert!(Relay::new(&home.0, Arc::new(Stub::default())).is_err());
+    let store = Store::open(&home.0).unwrap();
+    let device = store.device().unwrap();
+    let input = format!("{{\"pc_name\":\"Test PC\",\"peer_id\":\"{ID}\"}}\n");
+    let root = home.0.join(".local/share/framecurl-auto");
+    let port = root.join("port");
+    let key = root.join("leaf.key");
+    fs::write(
+        &port,
+        if device.port == 43521 {
+            "43522"
+        } else {
+            "43521"
+        },
+    )
+    .unwrap();
+    assert!(direct_pair(&home.0, input.as_bytes(), io::sink()).is_err());
+    fs::write(&port, device.port.to_string()).unwrap();
+    let old = fs::read(&key).unwrap();
+    fs::remove_file(&key).unwrap();
+    let mut out = vec![];
+    assert!(direct_pair(&home.0, input.as_bytes(), &mut out).is_err());
+    assert!(out.is_empty() && !key.exists() && store.peers().unwrap().is_empty());
+    fs::write(key, old).unwrap();
+    direct_pair(&home.0, input.as_bytes(), &mut out).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert!(value["cert_der"] == serde_json::json!(device.der));
+    drop(relay);
+    assert!(Relay::new(&home.0, Arc::new(Stub::default())).is_ok());
+}
+#[test]
+fn occupied_stream_port_reports_and_recovers() {
+    let home = Home::new();
+    let host = Arc::new(Stub::default());
+    let r = Relay::new(&home.0, host.clone()).unwrap();
+    let d = Store::open(&home.0).unwrap().device().unwrap();
+    let busy = TcpListener::bind((Ipv4Addr::UNSPECIFIED, d.port)).unwrap();
+    host.link.store(true, SeqCst);
+    let mut l = None;
+    assert!(r.listen(&mut l).is_err());
+    assert!(l.is_none());
+    drop(busy);
+    r.listen(&mut l).unwrap();
+    assert!(l.is_some());
+}

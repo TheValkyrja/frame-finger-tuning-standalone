@@ -302,8 +302,18 @@ pub fn serve(home: &Path) -> Result<()> {
     let r = relay.clone();
     thread::Builder::new().spawn(move || {
         let mut listener = None;
+        let mut failed = false;
         loop {
-            let _ = r.listen(&mut listener);
+            match r.listen(&mut listener) {
+                Ok(()) => failed = false,
+                Err(e) => {
+                    if !failed {
+                        eprintln!("stream listener unavailable ({:?}), retrying", e.kind());
+                    }
+                    failed = true;
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
             thread::sleep(Duration::from_millis(100));
         }
     })?;

@@ -7,6 +7,7 @@ use std::fs::OpenOptions;
 use subtle::ConstantTimeEq;
 
 pub struct Device {
+    _lease: Option<File>,
     pub identity: Identity,
     pub tls: Arc<ServerConfig>,
     pub der: Vec<u8>,
@@ -273,7 +274,22 @@ impl Store {
         result
     }
     pub fn device(&self) -> Result<Device> {
+        self.open_device(false)
+    }
+    pub fn open_device(&self, serving: bool) -> Result<Device> {
         let _lock = self.lock()?;
+        // Serialize startup with offline USB. A running relay owns the lease
+        // until its last stream/window has gone away, even across a crash of the CLI.
+        let lease = options()
+            .create(true)
+            .truncate(false)
+            .open(self.0.join(".identity.lock"))?;
+        let live = match lease.try_lock() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) if !serving => true,
+            Err(e) => return Err(e.into()),
+        };
+        let binding = self.0.join(".live-identity");
         let cert = self.0.join("leaf.pem");
         let key = self.0.join("leaf.key");
         let port_path = self.0.join("port");
@@ -284,6 +300,9 @@ impl Store {
                 .parse::<u16>()
                 .map_err(|_| invalid())?
         } else {
+            if live {
+                return Err(invalid());
+            }
             let p = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?
                 .local_addr()?
                 .port();
@@ -300,6 +319,9 @@ impl Store {
         } else {
             true
         };
+        if renew && live {
+            return Err(invalid());
+        }
         if renew {
             use rcgen::{
                 CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -336,7 +358,15 @@ impl Store {
             .and_then(|s| s.trim().split('.').next().map(|x| format!("{x}.local")))
             .filter(|h| valid_local_hostname(h))
             .unwrap_or_else(|| "frame.local".into());
+        let hash = ring::digest::digest(&ring::digest::SHA256, &der);
+        let tag = format!("{port} {}", hex(hash.as_ref()));
+        if serving {
+            write(&binding, tag.as_bytes())?;
+        } else if live && fs::read_to_string(binding)? != tag {
+            return Err(invalid());
+        }
         Ok(Device {
+            _lease: serving.then_some(lease),
             identity,
             tls: tls.into(),
             der,
