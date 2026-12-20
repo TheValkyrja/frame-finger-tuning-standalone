@@ -46,10 +46,17 @@ struct Form {
 }
 enum Action {
     Install,
+    Uninstall,
+    Unpair,
     Scan,
     Deploy,
     Usb,
     Wireless,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirm {
+    Uninstall,
+    Unpair,
 }
 fn run(action: Action, f: Form, tx: &Sender<Event>) -> Outcome {
     let base = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("找不到用户数据目录。")?);
@@ -59,7 +66,14 @@ fn run(action: Action, f: Form, tx: &Sender<Event>) -> Outcome {
     if matches!(action, Action::Install) {
         return install::install(base);
     }
+    if matches!(action, Action::Uninstall) {
+        return install::uninstall(base);
+    }
     let store = FilePeerStore::new(base.join("FrameCurlLink"));
+    if matches!(action, Action::Unpair) {
+        store.forget().map_err(|_| "解除配对失败，请重试。")?;
+        return Ok("已解除本机配对，驱动已保留。");
+    }
     let adb = if matches!(action, Action::Wireless) {
         None
     } else {
@@ -155,6 +169,7 @@ struct App {
     devices: Vec<String>,
     rx: Option<Receiver<Event>>,
     code: Option<(String, Sender<bool>)>,
+    confirm: Option<Confirm>,
     notice: String,
 }
 impl App {
@@ -164,6 +179,7 @@ impl App {
         }
         let f = self.form.clone();
         self.form.replace = false;
+        self.confirm = None;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.notice = "处理中…".into();
@@ -216,9 +232,39 @@ impl eframe::App for App {
                 return;
             }
             ui.add_enabled_ui(self.rx.is_none(), |ui| {
-                if ui.button("安装或更新 PC 驱动与边车").clicked() {
-                    self.start(Action::Install)
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("安装或更新 PC 驱动与边车").clicked() {
+                        self.start(Action::Install)
+                    }
+                    let unpair_armed = self.confirm == Some(Confirm::Unpair);
+                    let unpair_label = if unpair_armed {
+                        "确认解除本机配对"
+                    } else {
+                        "解除本机配对"
+                    };
+                    if ui.button(unpair_label).clicked() {
+                        if unpair_armed {
+                            self.start(Action::Unpair);
+                        } else {
+                            self.confirm = Some(Confirm::Unpair);
+                            self.notice = "再次点击以清除本机配对（不影响头显校准）。".into();
+                        }
+                    }
+                    let uninstall_armed = self.confirm == Some(Confirm::Uninstall);
+                    let uninstall_label = if uninstall_armed {
+                        "确认卸载驱动（保留配对）"
+                    } else {
+                        "卸载 PC 驱动"
+                    };
+                    if ui.button(uninstall_label).clicked() {
+                        if uninstall_armed {
+                            self.start(Action::Uninstall);
+                        } else {
+                            self.confirm = Some(Confirm::Uninstall);
+                            self.notice = "请先退出 SteamVR，再次点击以卸载 PC 驱动。".into();
+                        }
+                    }
+                });
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("电脑名称");

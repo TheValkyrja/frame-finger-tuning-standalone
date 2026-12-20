@@ -191,7 +191,12 @@ pub fn install(base: PathBuf) -> Result<&'static str, &'static str> {
         });
         if !report.errors.is_empty() {
             if !was_registered {
-                let _ = Command::new(&reg).arg("removedriver").arg(root).output();
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new(&reg)
+                    .creation_flags(0x08000000)
+                    .arg("removedriver")
+                    .arg(root)
+                    .output();
             }
             return Err(invalid());
         }
@@ -203,6 +208,83 @@ pub fn install(base: PathBuf) -> Result<&'static str, &'static str> {
         "已注册。旧程序仍被占用，重启后再次执行安装以完成清理。"
     } else {
         "PC 驱动与边车已安装。请重新启动 SteamVR。"
+    })
+}
+
+fn uninstall_stage(base: &Path, unregister: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    let link = base.join("FrameCurlLink");
+    let root = link.join("framecurl_link");
+    if !base.is_absolute() {
+        return Err(invalid());
+    }
+    if !checked(&link, true)? {
+        return Ok(());
+    }
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(link.join("install.lock"))?;
+    lock.try_lock()?;
+    if checked(&root, true)? {
+        let desc = root.join(DESC);
+        if !checked(&desc, false)? || fs::read_to_string(&desc)?.trim() != MANIFEST {
+            return Err(invalid());
+        }
+        unregister(&root)?;
+        for name in [DAEMON, DLL, DESC] {
+            let p = root.join(name);
+            if checked(&p, false)? {
+                fs::remove_file(&p)?;
+            }
+        }
+        for dir in ["bin/win64", "bin", ""] {
+            let p = root.join(dir);
+            if checked(&p, true)? {
+                let _ = fs::remove_dir(&p);
+            }
+        }
+    } else {
+        unregister(&root)?;
+    }
+    Ok(())
+}
+
+pub fn uninstall(base: PathBuf) -> Result<&'static str, &'static str> {
+    let reg = config(&base)
+        .ok()
+        .and_then(|c| c["runtime"][0].as_str().map(PathBuf::from))
+        .map(|r| r.join("bin/win64/vrpathreg.exe"))
+        .filter(|p| p.is_absolute() && p.is_file());
+    let mut pending = false;
+    uninstall_stage(&base, |root| {
+        if let Some(reg) = &reg {
+            if matches!(registered(&base, root), Ok(true)) {
+                use std::os::windows::process::CommandExt;
+                let res = Command::new(reg)
+                    .creation_flags(0x08000000)
+                    .arg("removedriver")
+                    .arg(root)
+                    .output()?;
+                if !res.status.success() || matches!(registered(&base, root), Ok(true)) {
+                    return Err(invalid());
+                }
+            }
+        }
+        let report = cleanup_legacy_autostart(CleanupOptions {
+            local_app_data: base.clone(),
+        });
+        if !report.errors.is_empty() {
+            return Err(invalid());
+        }
+        pending = report.pending_restart_cleanup;
+        Ok(())
+    })
+    .map_err(|_| "卸载未完成。请先退出 SteamVR 后重试。")?;
+    Ok(if pending {
+        "驱动已移除，旧程序仍被占用，重启后生效。配对信息已保留。"
+    } else {
+        "已移除 PC 驱动与旧自启项，配对信息已保留。"
     })
 }
 
@@ -246,6 +328,34 @@ mod tests {
         assert_eq!(fs::read(link.join("peer.bin")).unwrap(), b"keep");
         fs::write(root.join(DESC), b"foreign").unwrap();
         assert!(stage(&base, b"x", b"y", |_| Ok(())).is_err());
+        assert!(uninstall_stage(&base, |_| Ok(())).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
+    fn uninstall_removes_driver_and_preserves_peer() {
+        let base = std::env::temp_dir().join(format!(
+            "frame-uninstall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&base).unwrap();
+        let link = base.join("FrameCurlLink");
+        let root = link.join("framecurl_link");
+        stage(&base, b"driver1", b"sidecar1", |_| Ok(())).unwrap();
+        fs::write(link.join("peer.bin"), b"keep-peer").unwrap();
+        let mut called = false;
+        uninstall_stage(&base, |r| {
+            assert_eq!(r, root);
+            called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(called);
+        assert!(!root.exists());
+        assert_eq!(fs::read(link.join("peer.bin")).unwrap(), b"keep-peer");
         fs::remove_dir_all(base).unwrap();
     }
 }

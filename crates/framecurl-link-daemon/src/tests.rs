@@ -667,3 +667,97 @@ fn cached_address_cannot_revive_or_replace_pairing() {
     assert!(*store.load().unwrap().unwrap() == next);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn fragmented_fc01_does_not_delay_fct1_telemetry() {
+    let (srv_cfg, leaf) = make_test_server_identity();
+    let peer = PeerConfigV2 {
+        version: 2,
+        id: "33".repeat(16),
+        key: [0x44; 32],
+        cert_der: leaf,
+        port: 43521,
+        hostname: Some("steamframe.local".into()),
+        host_cache: None,
+        protocol_hint: ProtocolHint::Fca2,
+        paired_via: PairedVia::WirelessSas,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+
+    let srv_thread = thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let conn = ServerConnection::new(srv_cfg).unwrap();
+        let mut tls = StreamOwned::new(conn, sock);
+
+        let mut hbuf = [0u8; 64];
+        tls.read_exact(&mut hbuf).unwrap();
+        let hello = Fca2Hello::decode(&hbuf).unwrap();
+        let ack = hello.negotiate(CAP_CONTROL_FCC1 | CAP_TELEMETRY_FCT1);
+        tls.write_all(&ack.encode()).unwrap();
+        tls.flush().unwrap();
+
+        // First immediate FCT1 telemetry packet right after handshake.
+        let mut t1 = [0u8; FCT1_LEN];
+        tls.read_exact(&mut t1).unwrap();
+        Fct1Telemetry::decode(&t1).unwrap();
+
+        // Send only the first half of an FC01 frame, then wait for the 500 ms FCT1 tick
+        // BEFORE sending the second half. Previously read_exact_or_stop blocked up to 3s here!
+        let frame = hand(0.6);
+        tls.write_all(&frame[..600]).unwrap();
+        tls.flush().unwrap();
+
+        let started = Instant::now();
+        let mut t2 = [0u8; FCT1_LEN];
+        tls.read_exact(&mut t2).unwrap();
+        Fct1Telemetry::decode(&t2).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "500 ms FCT1 tick was delayed by fragmented FC01 read"
+        );
+
+        // Now complete the FC01 frame and keep TLS open briefly while stop takes effect.
+        tls.write_all(&frame[600..]).unwrap();
+        tls.flush().unwrap();
+        thread::sleep(Duration::from_millis(80));
+        stop_srv.store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(150));
+    });
+
+    let client_sock = TcpStream::connect(addr).unwrap();
+    let udp_recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_recv
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.connect(udp_recv.local_addr().unwrap()).unwrap();
+    let token = [0x99u8; 16];
+    let reader = MockStatus(Mutex::new(None));
+    let res = run_tls_session(
+        client_sock,
+        &peer,
+        token,
+        udp,
+        &reader,
+        Some(1234),
+        "2.9.6",
+        &stop,
+        |_| {},
+        None,
+    );
+    assert!(res.is_ok(), "session should stop cleanly: {res:?}");
+    srv_thread.join().unwrap();
+
+    // Confirm the reassembled fragmented FC01 frame reached UDP with the expected FCS2 token.
+    let mut pkt = [0u8; FCS2_LEN];
+    let n = udp_recv.recv(&mut pkt).unwrap();
+    assert_eq!(n, FCS2_LEN);
+    let env = Fcs2UdpEnvelope::decode(&pkt, &token).unwrap();
+    assert_eq!(env.session_token, token);
+    assert_eq!(env.payload[4], 9);
+}

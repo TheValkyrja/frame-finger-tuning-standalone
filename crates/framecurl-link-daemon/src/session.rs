@@ -99,7 +99,7 @@ pub fn run_tls_session(
     on_rates_line: Option<Box<dyn FnMut(String) + Send>>,
 ) -> Result<(), SessionError> {
     sock.set_nodelay(true).map_err(|_| SessionError::Io)?;
-    sock.set_read_timeout(Some(Duration::from_millis(200)))
+    sock.set_read_timeout(Some(Duration::from_millis(50)))
         .map_err(|_| SessionError::Io)?;
     sock.set_write_timeout(Some(Duration::from_secs(2)))
         .map_err(|_| SessionError::Io)?;
@@ -169,9 +169,7 @@ pub fn run_tls_session(
             .as_ref()
             .is_some_and(|a| a.negotiated_caps & CAP_TELEMETRY_FCT1 != 0);
 
-        let mut magic = [0u8; 4];
-        let mut fc01_buf: Packet = [0u8; FC01_LEN];
-        let mut fcc1_buf = [0u8; FCC1_LEN];
+        let mut acc = FrameAccumulator::new();
 
         let loop_res: Result<(), SessionError> = loop {
             if stop.load(Ordering::Relaxed) {
@@ -191,62 +189,38 @@ pub fn run_tls_session(
                 last_telemetry = Instant::now();
             }
 
-            // Read 4-byte frame magic with short read timeout so telemetry ticks fire on schedule.
-            match read_magic_non_fatal(&mut tls, &mut magic, stop) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(e) => break Err(e),
-            }
-
-            let frame_len = match &negotiated_caps {
-                Some(ack) => ack
-                    .downstream_len(&magic)
-                    .map_err(|_| SessionError::ProtocolViolation),
-                None => {
-                    if &magic == b"FC01" {
-                        Ok(FC01_LEN)
-                    } else {
-                        Err(SessionError::ProtocolViolation)
-                    }
-                }
-            };
-            let frame_len = match frame_len {
-                Ok(n) => n,
+            // Incremental non-blocking framing: each 50 ms read tick returns to the loop so
+            // 500 ms FCT1 telemetry and stop signals are never delayed by fragmented reads.
+            let frame_len = match acc.step(&mut tls, negotiated_caps.as_ref()) {
+                Ok(Some(len)) => len,
+                Ok(None) => continue,
                 Err(e) => break Err(e),
             };
 
             if frame_len == FC01_LEN {
-                fc01_buf[..4].copy_from_slice(&magic);
-                if let Err(e) =
-                    read_exact_or_stop(&mut tls, &mut fc01_buf[4..], stop, Duration::from_secs(3))
-                {
-                    break Err(e);
-                }
-                if validate_fc01(&fc01_buf).is_err() {
+                if validate_fc01(&acc.buf[..]).is_err() {
                     break Err(SessionError::ProtocolViolation);
                 }
+                let frame = acc.take_fc01();
+                let state = (frame[4] << 2) | frame[5];
+                let mode = frame[4];
+                let hands = frame[5];
                 if matches!(
-                    tx.try_send(PumpInput::Frame(Instant::now(), Box::new(fc01_buf))),
+                    tx.try_send(PumpInput::Frame(Instant::now(), frame)),
                     Err(mpsc::TrySendError::Disconnected(_))
                 ) {
                     break Err(SessionError::Io);
                 }
-                let state = (fc01_buf[4] << 2) | fc01_buf[5];
                 if state != last_reported_state {
-                    on_status(&format!("connected mode={} hands={}", fc01_buf[4], fc01_buf[5]));
+                    on_status(&format!("connected mode={mode} hands={hands}"));
                     last_reported_state = state;
                 }
             } else if frame_len == FCC1_LEN {
-                fcc1_buf[..4].copy_from_slice(&magic);
-                if let Err(e) =
-                    read_exact_or_stop(&mut tls, &mut fcc1_buf[4..], stop, Duration::from_secs(3))
-                {
-                    break Err(e);
-                }
-                let ctrl = match Fcc1Control::decode(&fcc1_buf) {
+                let ctrl = match Fcc1Control::decode(&acc.buf[..FCC1_LEN]) {
                     Ok(c) => c,
                     Err(_) => break Err(SessionError::ProtocolViolation),
                 };
+                acc.reset();
                 match ctrl.opcode {
                     ControlOpcode::PauseSync => {
                         let _ = tx.send(PumpInput::Pause);
@@ -267,29 +241,88 @@ pub fn run_tls_session(
     })
 }
 
-fn read_magic_non_fatal<R: Read>(
-    reader: &mut R,
-    magic: &mut [u8; 4],
-    stop: &AtomicBool,
-) -> Result<bool, SessionError> {
-    match reader.read(&mut magic[..1]) {
-        Ok(0) => Err(SessionError::Io),
-        Ok(1) => {
-            read_exact_or_stop(reader, &mut magic[1..], stop, Duration::from_secs(3))?;
-            Ok(true)
+const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct FrameAccumulator {
+    buf: Box<Packet>,
+    filled: usize,
+    expected: Option<usize>,
+    last_progress: Option<Instant>,
+}
+
+impl FrameAccumulator {
+    fn new() -> Self {
+        Self {
+            buf: Box::new([0u8; FC01_LEN]),
+            filled: 0,
+            expected: None,
+            last_progress: None,
         }
-        Ok(_) => unreachable!(),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(false)
+    }
+
+    fn reset(&mut self) {
+        self.filled = 0;
+        self.expected = None;
+        self.last_progress = None;
+    }
+
+    fn take_fc01(&mut self) -> Box<Packet> {
+        self.reset();
+        std::mem::replace(&mut self.buf, Box::new([0u8; FC01_LEN]))
+    }
+
+    fn step<R: Read>(
+        &mut self,
+        reader: &mut R,
+        negotiated_caps: Option<&Fca2Ack>,
+    ) -> Result<Option<usize>, SessionError> {
+        let target = self.expected.unwrap_or(4);
+        match reader.read(&mut self.buf[self.filled..target]) {
+            Ok(0) => Err(SessionError::Io),
+            Ok(n) => {
+                self.filled += n;
+                self.last_progress = Some(Instant::now());
+                if self.expected.is_none() && self.filled == 4 {
+                    let magic: [u8; 4] = [self.buf[0], self.buf[1], self.buf[2], self.buf[3]];
+                    let len = match negotiated_caps {
+                        Some(ack) => ack
+                            .downstream_len(&magic)
+                            .map_err(|_| SessionError::ProtocolViolation)?,
+                        None => {
+                            if &magic == b"FC01" {
+                                FC01_LEN
+                            } else {
+                                return Err(SessionError::ProtocolViolation);
+                            }
+                        }
+                    };
+                    self.expected = Some(len);
+                }
+                if self.expected == Some(self.filled) {
+                    Ok(self.expected)
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if self.filled > 0
+                    && self
+                        .last_progress
+                        .is_some_and(|t| t.elapsed() >= PARTIAL_FRAME_TIMEOUT)
+                {
+                    return Err(SessionError::Io);
+                }
+                Ok(None)
+            }
+            Err(e) => Err(classify_tls_err(&e)),
         }
-        Err(e) => Err(classify_tls_err(&e)),
     }
 }
 
