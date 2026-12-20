@@ -4,6 +4,7 @@ const LAUNCH: &str = "dashboard-launch";
 const GEN: &str = "manager/generation-state.json";
 const DESCRIPTOR: &str = "frame_finger_correction/driver.vrdrivermanifest";
 const OLD_DESKTOP: &str = "frame-finger-correction.desktop";
+pub(super) const OLD: &str = "framecurl-auto.service";
 const HELPER: &str = "driver/frame-release-dashboard";
 impl<S: SystemOps> Runner<S> {
     fn desktop(&self, n: &str) -> PathBuf {
@@ -45,6 +46,51 @@ impl<S: SystemOps> Runner<S> {
             paths.push(self.unit(n));
         }
         paths
+    }
+    fn old_unit(&self) -> Result<Option<String>> {
+        let p = self.unit(OLD);
+        safe(&p)?;
+        if !p.try_exists()? {
+            return Ok(None);
+        }
+        let bytes = limited(&p, 16384)?;
+        let body = std::str::from_utf8(&bytes).map_err(|_| err("legacy_conflict"))?;
+        let mut commands = body
+            .lines()
+            .filter(|s| s.trim_start().starts_with("ExecStart="));
+        require(
+            body.lines().next() == Some("# FrameCurlAuto v1")
+                && commands.next()
+                    == Some(
+                        "ExecStart=/usr/bin/python3 -B %h/.local/share/framecurl-auto/auto-host.py",
+                    )
+                && commands.next().is_none(),
+            "legacy_conflict",
+        )?;
+        Ok(Some(hash(&bytes)))
+    }
+    fn old_transition(&self, b: &Path, restore: bool) -> Result<()> {
+        let marker = b.join("old-relay.json");
+        if !marker.try_exists()? {
+            return Ok(());
+        }
+        let (id, enabled, active): (String, bool, bool) = read(&marker)?;
+        require(self.old_unit()?.as_ref() == Some(&id), "legacy_conflict")?;
+        if restore {
+            if enabled {
+                self.ops.systemctl_enable(OLD)?
+            }
+            if active {
+                self.ops.systemctl_start(OLD)?
+            }
+        } else if enabled || active {
+            self.ops.systemctl_disable(OLD)?;
+            require(
+                !self.ops.systemctl_is_active(OLD)? && !self.ops.systemctl_is_enabled(OLD)?,
+                "legacy_busy",
+            )?;
+        }
+        Ok(())
     }
     fn stop_panel(&self) -> Result<()> {
         for pid in self.ops.running_panel_pids()? {
@@ -93,6 +139,16 @@ impl<S: SystemOps> Runner<S> {
         }
         if no_restart {
             write(&b.join("no-restart"), b"1")?
+        }
+        if let Some(id) = self.old_unit()? {
+            save(
+                &b.join("old-relay.json"),
+                &(
+                    id,
+                    self.ops.systemctl_is_enabled(OLD)?,
+                    self.ops.systemctl_is_active(OLD)?,
+                ),
+            )?;
         }
         self.stop_panel()?;
         for p in self.paths().into_iter().chain([self.release(m)]) {
@@ -184,6 +240,7 @@ impl<S: SystemOps> Runner<S> {
         self.register(&helper, registered)?;
         let since = self.ops.now_unix_ms();
         self.ops.systemctl_restart(STEAM)?;
+        self.old_transition(&b, true)?;
         require(
             self.ops.vrpathreg_find_driver(DRIVER)? == registered,
             "restore",
@@ -228,6 +285,7 @@ impl<S: SystemOps> Runner<S> {
     pub(super) fn switch(&self, t: &TaskRecord, m: &BundleManifest) -> Result<()> {
         let src = self.gen(&t.source_bundle_id);
         let helper = src.join(HELPER);
+        self.old_transition(&self.backup(t), false)?;
         if !self.ops.systemctl_is_active(STEAM)? {
             self.ops.systemctl_start(STEAM)?;
         }

@@ -14,6 +14,8 @@ use TaskAction::*;
 #[derive(Default)]
 struct Mock {
     registered: Cell<bool>,
+    old_active: Cell<bool>,
+    old_enabled: Cell<bool>,
     stream: Cell<bool>,
     crash: Cell<Option<TaskPhase>>,
     fail: Cell<u8>,
@@ -26,19 +28,32 @@ impl SystemOps for Mock {
             panic!("power loss")
         }
     }
-    fn systemctl_is_active(&self, _: &str) -> Result<bool> {
-        Ok(true)
+    fn systemctl_is_enabled(&self, _: &str) -> Result<bool> {
+        Ok(self.old_enabled.get())
     }
-    fn systemctl_start(&self, _: &str) -> Result<()> {
+    fn systemctl_is_active(&self, u: &str) -> Result<bool> {
+        Ok(u != deploy::OLD || self.old_active.get())
+    }
+    fn systemctl_start(&self, u: &str) -> Result<()> {
+        if u == deploy::OLD {
+            self.old_active.set(true)
+        }
         Ok(())
     }
     fn systemctl_restart(&self, _: &str) -> Result<()> {
         Ok(())
     }
-    fn systemctl_enable(&self, _: &str) -> Result<()> {
+    fn systemctl_enable(&self, u: &str) -> Result<()> {
+        if u == deploy::OLD {
+            self.old_enabled.set(true)
+        }
         Ok(())
     }
-    fn systemctl_disable(&self, _: &str) -> Result<()> {
+    fn systemctl_disable(&self, u: &str) -> Result<()> {
+        if u == deploy::OLD {
+            self.old_enabled.set(false);
+            self.old_active.set(false)
+        }
         Ok(())
     }
     fn systemctl_daemon_reload(&self) -> Result<()> {
@@ -644,4 +659,40 @@ fn unknown_settings_and_poses() {
     assert!(settings::valid_reference(&b));
     b[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(!settings::valid_reference(&b));
+}
+#[test]
+fn launcher_sees_disable_and_disabled_upgrade() {
+    let f = Test::new();
+    f.install(1, false).unwrap();
+    let state = f.r.root.join(STATE);
+    let marker = state.join("pc-disabled.json");
+    let old = state.join("disabled.json");
+    let mode = state.join("curl-mode.txt");
+    write(&mode, b"9\n").unwrap();
+    f.run(Disable).unwrap();
+    assert!(marker.is_file());
+    fs::rename(&marker, &old).unwrap();
+    f.install(2, false).unwrap();
+    assert!(marker.is_file() && !old.exists());
+    assert_eq!(fs::read_to_string(&mode).unwrap(), "0\n");
+    f.run(Enable).unwrap();
+    assert!(!marker.exists());
+    assert_eq!(fs::read_to_string(mode).unwrap(), "9\n");
+}
+#[test]
+fn legacy_unit_migration_and_rollback() {
+    let f = Test::new();
+    let unit = f.r.home.join(".config/systemd/user").join(deploy::OLD);
+    write(&unit, b"# foreign\n").unwrap();
+    assert!(f.install(1, false).is_err());
+    write(&unit,b"# FrameCurlAuto v1\n[Service]\nExecStart=/usr/bin/python3 -B %h/.local/share/framecurl-auto/auto-host.py\n").unwrap();
+    let o = &f.r.ops;
+    o.old_enabled.set(true);
+    o.old_active.set(true);
+    o.fail.set(1);
+    assert!(f.install(1, false).is_err());
+    assert!(o.old_enabled.get() && o.old_active.get());
+    f.install(1, false).unwrap();
+    assert!(!o.old_enabled.get() && !o.old_active.get());
+    assert!(unit.exists());
 }
