@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+
+[package]
+name="framecurl-pc-setup"
+version="0.1.0"
+edition="2021"
+publish=false
+
+[features]
+embedded = []
+
+[[bin]]
+name="framecurl-pc-setup"
+path="src/main.rs"
+
+[[bin]]
+name="framecurl-link-daemon"
+path="../../crates/framecurl-link-daemon/src/main.rs"
+
+[dependencies]
+frame-protocol={path="../../crates/frame-protocol"}
+frame-pairing-proto={path="../../crates/frame-pairing-proto"}
+frame-adb-bridge={path="../../crates/frame-adb-bridge"}
+frame-task-runner={path="../../crates/frame-task-runner"}
+frame-pc-cleanup={path="../../crates/frame-pc-cleanup"}
+framecurl-link-daemon={path="../../crates/framecurl-link-daemon"}
+eframe={version="=0.31.1",default-features=false,features=["glow","default_fonts"]}
+serde_json="=1.0.157"
+zeroize="=1.9.2"
+ring="=0.17.14"
+
+[profile.release]
+strip=true
+panic="abort"
+opt-level=2

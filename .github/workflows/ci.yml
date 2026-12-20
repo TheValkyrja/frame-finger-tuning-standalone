@@ -61,9 +61,11 @@ jobs:
           done
           cargo test --locked "${packages[@]}"
           cargo clippy --locked --all-targets "${packages[@]}" -- -D warnings
-      - name: Standalone Windows build
-        run: .\scripts\build-windows.ps1
+      - name: Legacy Windows build
+        if: hashFiles('src/curl/pc_job.rs') == ''
+        run: .\scripts\build-windows.ps1 -Legacy
       - name: Legacy archive embedding and --check smoke test
+        if: hashFiles('src/curl/pc_job.rs') == ''
         run: |
           $fixture = Join-Path $env:RUNNER_TEMP 'legacy'
           New-Item -ItemType Directory -Path $fixture | Out-Null
@@ -71,4 +73,32 @@ jobs:
           $archive = Join-Path $fixture 'fixture.tar.gz'
           tar.exe -czf $archive -C $fixture payload.json
           if ($LASTEXITCODE) { throw 'Cannot build archive fixture' }
-          .\scripts\build-windows.ps1 -HeadsetPackage $archive
+          .\scripts\build-windows.ps1 -Legacy -HeadsetPackage $archive
+  pc-delivery:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Temporary integration fixtures until the independent PRs reach main.
+      # Use the actual checked-out sources whenever available.
+      - uses: actions/checkout@v4
+        if: hashFiles('src/curl/pc_job.rs') == ''
+        with:
+          ref: 40735d3450148db9febec8a2d1a6f159e6c053ec
+          path: build/a2-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: hashFiles('crates/framecurl-link-daemon/Cargo.toml') == ''
+        with:
+          ref: a6db02454489c02087f2fff6bbfbc32644e96d8a
+          path: build/a4-source
+          persist-credentials: false
+      - name: Validate the Windows release with A2 and A4
+        run: |
+          if (Test-Path build/a2-source) {
+            Copy-Item build/a2-source/src/curl/pc.rs,build/a2-source/src/curl/pc_job.rs src/curl/
+            Copy-Item build/a2-source/crates/frame-pc-cleanup crates/ -Recurse
+          }
+          if (Test-Path build/a4-source) {
+            Copy-Item build/a4-source/crates/framecurl-link-daemon,build/a4-source/crates/frame-adb-bridge crates/ -Recurse
+          }
+          .\scripts\build-windows.ps1
