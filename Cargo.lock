@@ -1027,6 +1027,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "frame-adb-bridge"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "frame-protocol",
+ "frame-task-runner",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "zeroize",
+]
+
+[[package]]
 name = "frame-app"
 version = "0.1.0"
 dependencies = [
@@ -1106,6 +1121,18 @@ dependencies = [
  "ring",
  "rustls",
  "serde",
+ "serde_json",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "framecurl-link-daemon"
+version = "0.1.0"
+dependencies = [
+ "frame-protocol",
+ "ring",
+ "rustls",
  "serde_json",
  "subtle",
  "zeroize",
