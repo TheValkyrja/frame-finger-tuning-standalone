@@ -4,6 +4,9 @@ members = [
     "crates/frame-protocol",
     "crates/frame-pairing-proto",
     "crates/frame-task-runner",
+    "crates/frame-pc-cleanup",
+    "crates/frame-tuning-relay",
+    "crates/frame-app",
     "crates/frame-adb-bridge",
     "crates/framecurl-link-daemon",
 ]
