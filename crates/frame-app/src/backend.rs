@@ -191,11 +191,10 @@ fn send_unix_ipc(socket_path: &Path, req: &RelayIpcRequest) -> io::Result<RelayI
     static CONNECTING: AtomicUsize = AtomicUsize::new(0);
     let budget = Duration::from_millis(REQUEST_TIMEOUT_MS);
     let deadline = std::time::Instant::now() + budget;
-    CONNECTING
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < 2).then_some(n + 1)
-        })
-        .map_err(|_| io::ErrorKind::WouldBlock)?;
+    if CONNECTING.fetch_add(1, Ordering::AcqRel) >= 2 {
+        CONNECTING.fetch_sub(1, Ordering::Release);
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let path = socket_path.to_owned();
     if let Err(e) = std::thread::Builder::new().spawn(move || {
