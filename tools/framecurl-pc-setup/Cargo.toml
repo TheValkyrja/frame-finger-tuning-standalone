@@ -20,6 +20,7 @@ name="framecurl-link-daemon"
 path="../../crates/framecurl-link-daemon/src/main.rs"
 
 [dependencies]
+frame-devkit-bridge={path="../../crates/frame-devkit-bridge"}
 frame-protocol={path="../../crates/frame-protocol"}
 frame-adb-bridge={path="../../crates/frame-adb-bridge"}
 frame-task-runner={path="../../crates/frame-task-runner"}

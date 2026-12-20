@@ -479,3 +479,57 @@ fn usb_direct_pair_uses_stdin_json_and_never_leaks_key_on_error() {
         }
     ));
 }
+
+#[test]
+fn transport_binding_and_local_pairing_never_put_peer_fields_in_argv() {
+    struct Endpoint(PairedVia);
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    impl Remote for Endpoint {
+        fn via(&self) -> PairedVia {
+            self.0
+        }
+        fn upload(&self, _: &Path, _: &str) -> Result<()> {
+            panic!()
+        }
+        fn run(&self, script: &str, input: Option<&[u8]>, _: usize) -> Result<CommandOutput> {
+            assert!(!script.contains(ID) && !script.contains("alice-pc"));
+            let reply = if script.contains("uname -s") {
+                NATIVE_PROBE_OK.to_owned()
+            } else {
+                let request: serde_json::Value = serde_json::from_slice(input.unwrap()).unwrap();
+                assert!(input.unwrap().ends_with(b"\n"));
+                if script.contains("direct-pair-local") {
+                    assert_eq!(
+                        request,
+                        serde_json::json!({"pc_name":"alice-pc","peer_id":ID,"paired_via":self.0})
+                    );
+                    serde_json::json!({"id":ID,"key":vec![7u8;32],"cert_der":vec![0x30;200],"port":43521,"hostname":"frame.local"}).to_string()
+                } else if script.contains("revoke-local") {
+                    assert_eq!(request, serde_json::json!({"peer_id":ID}));
+                    "{\"revoked\":true}\n".into()
+                } else {
+                    assert!(script.contains("/etc/machine-id"));
+                    assert_eq!(request, serde_json::json!({"peer":ID}));
+                    serde_json::json!({"machine":"f".repeat(64),"binding":sha256_hex(&[7;32]),"cert":sha256_hex(&[0x30;200])}).to_string()
+                }
+            };
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: Zeroizing::new(reply.into_bytes()),
+            })
+        }
+    }
+    for via in [PairedVia::UsbAdb, PairedVia::LegacySsh] {
+        let transport = Endpoint(via);
+        let mut peer = pair_local(&transport, ID, "alice-pc").unwrap();
+        assert_eq!(peer.paired_via, via);
+        assert_eq!(peer.protocol_hint, ProtocolHint::Fca2);
+        assert!(inspect(&transport, Some(&peer)).unwrap().owns_peer);
+        peer.key[0] ^= 1;
+        assert!(!inspect(&transport, Some(&peer)).unwrap().owns_peer);
+        peer.key[0] ^= 1;
+        peer.cert_der[0] ^= 1;
+        assert!(!inspect(&transport, Some(&peer)).unwrap().owns_peer);
+        revoke_local(&transport, ID).unwrap();
+    }
+}

@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod adb_bundle;
 mod install;
+mod orchestrate;
 
 use eframe::egui::{
     self, vec2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText,
@@ -29,7 +30,7 @@ const DANGER_BG: Color32 = Color32::from_rgb(75, 35, 41);
 
 type Outcome = Result<String, String>;
 
-/// Discovered Steam Frame endpoint (USB ready today; wireless Devkit plugs in via A7).
+/// Discovered Steam Frame endpoint (physical USB only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DetectedHeadset {
     Usb { serial: String },
@@ -70,10 +71,15 @@ struct Form {
     archive: String,
     pc_name: String,
     replace_pair: bool,
+    deploy_only: bool,
+    wireless: bool,
+    manual_ip: String,
 }
 
 enum Action {
     OneClickAll,
+    Retry,
+    Discover,
     PcOnly,
     Uninstall,
     Unpair,
@@ -86,6 +92,7 @@ struct PollSnapshot {
 
 enum Event {
     Step(usize, StepState, String),
+    Discovered(Vec<String>),
     Done(Outcome),
 }
 
@@ -117,107 +124,17 @@ fn poll_environment(adb_override: &str) -> PollSnapshot {
     PollSnapshot { pc, headsets }
 }
 
-fn run_one_click(f: &Form, tx: &Sender<Event>) -> Outcome {
-    let base = local_app_data()?;
-
-    // Step 0: Install or update PC driver & sidecar.
-    let _ = tx.send(Event::Step(0, StepState::Running, "正在安装或更新 PC 驱动与边车…".into()));
-    let pc_msg = match install::install(base.clone()) {
-        Ok(msg) => {
-            let _ = tx.send(Event::Step(0, StepState::Done, msg.into()));
-            msg
-        }
-        Err(err) => {
-            let _ = tx.send(Event::Step(0, StepState::Failed, err.into()));
-            return Err(err.into());
-        }
-    };
-
-    // Step 1: Verify Ed25519 signature and deploy headset bundle over USB.
-    let _ = tx.send(Event::Step(1, StepState::Running, "正在验签并部署头显包…".into()));
-    if f.selected_key.is_empty() {
-        let _ = tx.send(Event::Step(1, StepState::Failed, "未检测到 Steam Frame。".into()));
-        return Err("未检测到可部署的 Steam Frame，请连接 USB 线后重试。".into());
-    }
-    let archive_trimmed = f.archive.trim();
-    if archive_trimmed.is_empty() || !Path::new(archive_trimmed).is_file() {
-        let _ = tx.send(Event::Step(1, StepState::Failed, "未找到头显签名安装包。".into()));
-        return Err("未找到 FrameFingerTuning-ARM64.tar.gz，请将其放在同目录或在「更多维护」中指定。".into());
-    }
-    let adb_path = adb_bundle::resolve_adb(&base, &f.adb_override).map_err(|e| {
-        let _ = tx.send(Event::Step(1, StepState::Failed, e.into()));
-        e.to_owned()
-    })?;
-    let exe = ProcessAdbExecutor::new(adb_path);
-    let keys = frame_task_runner::RELEASE_KEYS;
-    if keys.primary.is_none() && keys.secondary.is_none() {
-        let _ = tx.send(Event::Step(1, StepState::Failed, "未配置发布公钥。".into()));
-        return Err("该构建尚未配置发布公钥，无法部署头显安装包。".into());
-    }
-    if adb::deploy_bundle(
-        &exe,
-        &f.selected_key,
-        Path::new(archive_trimmed),
-        keys,
-        Default::default(),
-        &mut |_| {},
-    )
-    .is_err()
-    {
-        let _ = tx.send(Event::Step(1, StepState::Failed, "头显部署失败。".into()));
-        return Err("头显部署未确认成功，请检查签名、USB 连接和头显任务记录。".into());
-    }
-    let _ = tx.send(Event::Step(1, StepState::Done, "头显端已部署。".into()));
-
-    // Step 2: Automatic USB direct pairing (preserves existing peer unless replace is checked).
-    let _ = tx.send(Event::Step(2, StepState::Running, "正在自动配对头显…".into()));
-    let dir = base.join("FrameCurlLink");
-    fs::create_dir_all(&dir).map_err(|_| "目录不可用。".to_owned())?;
-    let _pair_guard = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("setup-pair.lock"))
-        .map_err(|_| "配对目录不可用。".to_owned())?;
-    _pair_guard
-        .try_lock()
-        .map_err(|_| "另一个安装器正在执行配对。".to_owned())?;
-
-    let store = FilePeerStore::new(&dir);
-    let existing = store
-        .load()
-        .map_err(|_| "无法读取现有配对，已保留原文件。".to_owned())?;
-    if existing.is_some() && !f.replace_pair {
-        let _ = tx.send(Event::Step(2, StepState::Done, "已保留现有配对。".into()));
-        return Ok(format!("双端已更新并保留现有配对。{pc_msg}"));
-    }
-
-    let name = f.pc_name.trim();
-    if !(1..=64).contains(&name.len()) || name.chars().any(char::is_control) {
-        let _ = tx.send(Event::Step(2, StepState::Failed, "电脑名称无效。".into()));
-        return Err("请输入有效的电脑名称（1–64 字符）。".into());
-    }
-    let mut id_bytes = [0u8; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut id_bytes)
-        .map_err(|_| "随机源不可用。".to_owned())?;
-    let peer_id = format!("{:032x}", u128::from_be_bytes(id_bytes));
-
-    let peer = adb::direct_pair_usb(&exe, &f.selected_key, name, Some(&peer_id)).map_err(|_| {
-        let _ = tx.send(Event::Step(2, StepState::Failed, "自动配对失败。".into()));
-        "USB 配对失败，请确认头显中继已启动并重试。".to_owned()
-    })?;
-    store.save(&peer).map_err(|_| {
-        let _ = tx.send(Event::Step(2, StepState::Failed, "本地保存配对失败。".into()));
-        "本地保存配对失败，请在头显取消本次配对后重试。".to_owned()
-    })?;
-    let _ = tx.send(Event::Step(2, StepState::Done, "已完成配对。".into()));
-    Ok("双端已安装并完成自动配对。启动 SteamVR / Steam Link 即可使用。".into())
-}
-
 fn run_action(action: Action, f: Form, tx: &Sender<Event>) -> Outcome {
     match action {
-        Action::OneClickAll => run_one_click(&f, tx),
+        Action::OneClickAll => orchestrate::run(&f, tx, false),
+        Action::Retry => orchestrate::run(&f, tx, true),
+        Action::Discover => {
+            let choices: Vec<_> = frame_devkit_bridge::discover().into_iter().map(|ip| ip.to_string()).collect();
+            let n = choices.len();
+            let _ = tx.send(Event::Discovered(choices));
+            Ok(if n == 0 { "未发现开发主机服务，可手动填写头显局域网 IP。".into() }
+               else { format!("发现 {n} 台候选设备，请核对头显 IP。") })
+        }
         Action::PcOnly => {
             let base = local_app_data()?;
             install::install(base).map(str::to_owned).map_err(str::to_owned)
@@ -228,6 +145,7 @@ fn run_action(action: Action, f: Form, tx: &Sender<Event>) -> Outcome {
         }
         Action::Unpair => {
             let base = local_app_data()?;
+            let _guard = orchestrate::lock(&base.join("FrameCurlLink"))?;
             let store = FilePeerStore::new(base.join("FrameCurlLink"));
             store.forget().map_err(|_| "解除配对失败，请重试。".to_owned())?;
             Ok("已解除本机配对，驱动已保留。".into())
@@ -332,6 +250,7 @@ struct App {
     form: Form,
     pc: install::PcStatus,
     headsets: Vec<DetectedHeadset>,
+    candidates: Vec<String>,
     poll_rx: Option<Receiver<PollSnapshot>>,
     next_poll: Instant,
     action_rx: Option<Receiver<Event>>,
@@ -359,6 +278,7 @@ impl App {
             form,
             pc: install::PcStatus::default(),
             headsets: Vec::new(),
+            candidates: Vec::new(),
             poll_rx: None,
             next_poll: Instant::now(),
             action_rx: None,
@@ -385,7 +305,7 @@ impl App {
         if self.action_rx.is_some() {
             return;
         }
-        let is_one_click = matches!(action, Action::OneClickAll);
+        let is_one_click = matches!(action, Action::OneClickAll | Action::Retry);
         let form = self.form.clone();
         self.confirm = None;
         self.steps = is_one_click.then_some([StepState::Idle; 3]);
@@ -437,10 +357,15 @@ impl App {
                         };
                         self.notice = Some((msg, color));
                     }
+                    Ok(Event::Discovered(choices)) => {
+                        self.candidates = choices;
+                    }
                     Ok(Event::Done(res)) => {
                         match res {
                             Ok(msg) => {
-                                self.form.replace_pair = false;
+                                if self.steps.is_some() {
+                                    self.form.replace_pair = false;
+                                }
                                 self.notice = Some((msg, GREEN));
                             }
                             Err(err) => {
@@ -474,7 +399,12 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(200));
         let busy = self.action_rx.is_some();
 
+        if busy && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.notice = Some(("请等待当前操作和临时授权清理结束。".into(), AMBER));
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
+          egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal(|h| {
                 h.label(
                     RichText::new("Frame 指尖调校 · PC 安装与配对")
@@ -512,8 +442,31 @@ impl eframe::App for App {
                 });
 
                 card(&mut cols[1], |u| {
-                    u.label(RichText::new("Steam Frame 头显").size(13.0).color(MUTED));
-                    if self.headsets.is_empty() {
+                    u.add_enabled_ui(!busy, |u| {
+                        u.horizontal(|h| {
+                            h.label(RichText::new("头显").size(13.0).color(MUTED));
+                            h.selectable_value(&mut self.form.wireless, false, "USB");
+                            h.selectable_value(&mut self.form.wireless, true, "无线 Devkit");
+                        });
+                    });
+                    if self.form.wireless {
+                        u.add_enabled_ui(!busy, |u| {
+                            u.horizontal(|h| {
+                                h.add(egui::TextEdit::singleline(&mut self.form.manual_ip)
+                                    .desired_width(128.0).hint_text("头显 IPv4"));
+                                if h.button("发现").clicked() { self.start(Action::Discover); }
+                            });
+                            if !self.candidates.is_empty() {
+                                egui::ComboBox::from_id_salt("devkit_ips")
+                                    .selected_text("选择发现的头显").show_ui(u, |c| {
+                                        for ip in &self.candidates {
+                                            c.selectable_value(&mut self.form.manual_ip, ip.clone(), ip);
+                                        }
+                                    });
+                            }
+                            u.label(RichText::new("仅限可信局域网，首次连接将记录主机指纹。").size(12.0).color(AMBER));
+                        });
+                    } else if self.headsets.is_empty() {
                         u.label(RichText::new("○ 未检测到头显").size(15.0).strong().color(AMBER));
                         u.label(
                             RichText::new("请通过 USB 线连接头显（自动检测）")
@@ -586,11 +539,21 @@ impl eframe::App for App {
             }
 
             // Primary Action Row: 1-click full deploy & pair + PC-only install/update.
-            let can_one_click = !busy && !self.form.selected_key.is_empty();
+            let can_one_click = !busy && if self.form.wireless {
+                frame_devkit_bridge::address(&self.form.manual_ip).is_ok()
+            } else { !self.form.selected_key.is_empty() };
+            ui.add_enabled_ui(!busy, |u| {
+                u.horizontal(|h| {
+                    if h.checkbox(&mut self.form.deploy_only, "仅更新部署").changed() { self.form.replace_pair = false; }
+                    if h.checkbox(&mut self.form.replace_pair, "覆盖配对").changed() { self.form.deploy_only = false; }
+                });
+            });
             ui.horizontal(|h| {
                 let primary_label = if busy {
                     "正在执行…"
-                } else if self.pc.driver_installed && self.pc.paired {
+                } else if self.form.deploy_only {
+                    "更新双端并保留配对"
+                } else if self.pc.driver_installed && self.pc.paired && !self.form.replace_pair {
                     "一键更新双端"
                 } else {
                     "一键部署双端并配对"
@@ -601,6 +564,9 @@ impl eframe::App for App {
                 if btn(h, "仅安装 / 更新 PC", 160.0, 44.0, false, false, !busy) {
                     self.start(Action::PcOnly);
                 }
+                if btn(h, "重试配对", 96.0, 44.0, false, false, can_one_click && !self.form.deploy_only) {
+                    self.start(Action::Retry);
+                }
             });
 
             // Collapsible bottom drawer for low-frequency maintenance and overrides.
@@ -608,7 +574,7 @@ impl eframe::App for App {
             let toggle = if self.more_open {
                 "▾ 收起更多维护"
             } else {
-                "▸ 更多维护（解除配对 / 卸载 PC 驱动 / 替换配对 / 路径设置）"
+                "▸ 更多维护（解除配对 / 卸载 PC 驱动 / 路径设置）"
             };
             if ui
                 .add(egui::Button::new(RichText::new(toggle).size(13.0).color(MUTED)).frame(false))
@@ -667,7 +633,6 @@ impl eframe::App for App {
                     u.horizontal(|h| {
                         h.label(RichText::new("电脑名称：").size(13.0).color(MUTED));
                         h.add(egui::TextEdit::singleline(&mut self.form.pc_name).desired_width(180.0));
-                        h.checkbox(&mut self.form.replace_pair, "一键部署时覆盖已有配对");
                     });
                     u.horizontal(|h| {
                         h.label(RichText::new("头显包路径：").size(13.0).color(MUTED));
@@ -691,6 +656,7 @@ impl eframe::App for App {
                     });
                 });
             }
+          });
         });
     }
 }
