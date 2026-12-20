@@ -7,8 +7,9 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Frame 指尖调校 · 管理中心")
-            .with_inner_size([840.0, 620.0]),
+            .with_title("Frame 指尖调校")
+            .with_inner_size([620.0, 480.0])
+            .with_min_inner_size([520.0, 380.0]),
         ..Default::default()
     };
     let backend = Arc::new(FrameBackend::from_env());

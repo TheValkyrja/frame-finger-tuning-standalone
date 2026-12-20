@@ -38,6 +38,35 @@ fn valid_image(data: &[u8], dll: bool) -> bool {
 pub fn ready() -> bool {
     valid_image(PAYLOAD.0, true) && valid_image(PAYLOAD.1, false)
 }
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PcStatus {
+    pub steamvr_found: bool,
+    pub driver_installed: bool,
+    pub driver_registered: bool,
+    pub paired: bool,
+}
+
+pub fn inspect(base: &Path) -> PcStatus {
+    let steamvr_found = config(base)
+        .ok()
+        .and_then(|c| c["runtime"][0].as_str().map(PathBuf::from))
+        .map(|r| r.join("bin/win64/vrpathreg.exe"))
+        .is_some_and(|p| p.is_absolute() && p.is_file());
+    let link = base.join("FrameCurlLink");
+    let root = link.join("framecurl_link");
+    let driver_installed = matches!(checked(&root.join(DLL), false), Ok(true))
+        && matches!(checked(&root.join(DAEMON), false), Ok(true))
+        && matches!(checked(&root.join(DESC), false), Ok(true));
+    let driver_registered = matches!(registered(base, &root), Ok(true));
+    let paired = matches!(checked(&link.join("peer.bin"), false), Ok(true));
+    PcStatus {
+        steamvr_found,
+        driver_installed,
+        driver_registered,
+        paired,
+    }
+}
 fn invalid() -> io::Error {
     io::Error::other("unexpected PC installation")
 }

@@ -21,7 +21,6 @@ path="../../crates/framecurl-link-daemon/src/main.rs"
 
 [dependencies]
 frame-protocol={path="../../crates/frame-protocol"}
-frame-pairing-proto={path="../../crates/frame-pairing-proto"}
 frame-adb-bridge={path="../../crates/frame-adb-bridge"}
 frame-task-runner={path="../../crates/frame-task-runner"}
 frame-pc-cleanup={path="../../crates/frame-pc-cleanup"}

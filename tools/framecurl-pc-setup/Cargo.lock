@@ -658,17 +658,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "frame-pairing-proto"
-version = "0.1.0"
-dependencies = [
- "frame-protocol",
- "ring",
- "rustls",
- "subtle",
- "zeroize",
-]
-
-[[package]]
 name = "frame-pc-cleanup"
 version = "0.1.0"
 dependencies = [
@@ -720,7 +709,6 @@ dependencies = [
  "eframe",
  "flate2",
  "frame-adb-bridge",
- "frame-pairing-proto",
  "frame-pc-cleanup",
  "frame-protocol",
  "frame-task-runner",

@@ -1,17 +1,16 @@
-//! Local-first 2D management center UI for Steam Frame (`eframe` / `egui`).
+//! Single-screen 2D management center UI (UI-A) for Steam Frame (`eframe` / `egui`).
 use crate::{
-    backend::{AppSnapshot, Backend, RunnerAction},
+    backend::{AppSnapshot, Backend, RunnerAction, UpdateCheckResult},
     state::{
-        aged_view, derive_local_health, format_sas_grouped, paired_via_label,
-        rollback_availability, should_show_pc_card, LocalHealth, RollbackAvailability,
-        TelemetryView,
+        aged_view, derive_local_health, rollback_availability, should_show_pc_card, LocalHealth,
+        RollbackAvailability, TelemetryView,
     },
 };
 use eframe::egui::{
     self, vec2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText,
     Stroke, Vec2,
 };
-use frame_protocol::ipc::{RelayIpcRequest, RelayIpcResponse};
+use frame_protocol::ipc::RelayIpcRequest;
 use std::{
     fs,
     path::PathBuf,
@@ -31,20 +30,12 @@ const MUTED: Color32 = Color32::from_rgb(156, 177, 196);
 const GREEN: Color32 = Color32::from_rgb(98, 228, 191);
 const AMBER: Color32 = Color32::from_rgb(255, 201, 119);
 const RED: Color32 = Color32::from_rgb(255, 150, 145);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Home,
-    PcPairing,
-    Maintenance,
-}
+const DANGER_BG: Color32 = Color32::from_rgb(75, 35, 41);
 
 enum UiEvent {
     Polled(Box<AppSnapshot>),
-    ActionDone {
-        result: Result<String, String>,
-        pairing_port: Option<u16>,
-    },
+    ActionDone(Result<String, String>),
+    UpdateChecked(UpdateCheckResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +43,13 @@ enum ConfirmAction {
     Rollback,
     Uninstall,
     RevokePeer(String),
+}
+
+#[derive(Debug, Clone)]
+struct PendingUpdate {
+    version: String,
+    download_url: String,
+    sha256: String,
 }
 
 pub fn apply_theme_and_fonts(ctx: &egui::Context) {
@@ -109,7 +107,7 @@ pub fn apply_theme_and_fonts(ctx: &egui::Context) {
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(10.0, 10.0);
         s.text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(16.0));
+            .insert(egui::TextStyle::Body, FontId::proportional(15.0));
     });
 }
 
@@ -117,19 +115,28 @@ fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0_f32, EDGE))
-        .corner_radius(14.0)
-        .inner_margin(16)
+        .corner_radius(12.0)
+        .inner_margin(14)
         .show(ui, |u| {
             u.set_min_width(u.available_width());
             body(u);
         });
 }
 
-fn action_btn(ui: &mut egui::Ui, label: &str, min_w: f32, primary: bool, enabled: bool) -> bool {
+fn action_btn(
+    ui: &mut egui::Ui,
+    label: &str,
+    min_w: f32,
+    primary: bool,
+    danger: bool,
+    enabled: bool,
+) -> bool {
     let text_color = if !enabled {
         MUTED
     } else if primary {
         BG
+    } else if danger {
+        RED
     } else {
         TEXT
     };
@@ -137,13 +144,15 @@ fn action_btn(ui: &mut egui::Ui, label: &str, min_w: f32, primary: bool, enabled
         Color32::from_rgb(33, 45, 57)
     } else if primary {
         GREEN
+    } else if danger {
+        DANGER_BG
     } else {
         EDGE
     };
-    let btn = egui::Button::new(RichText::new(label).size(16.0).color(text_color))
+    let btn = egui::Button::new(RichText::new(label).size(15.0).color(text_color))
         .fill(fill)
         .corner_radius(8.0)
-        .min_size(Vec2::new(min_w, 44.0));
+        .min_size(Vec2::new(min_w, 40.0));
     ui.add_enabled(enabled, btn).clicked()
 }
 
@@ -158,17 +167,15 @@ fn health_color(health: LocalHealth) -> Color32 {
 
 pub struct ManagerApp {
     backend: Arc<dyn Backend>,
-    tab: Tab,
     snapshot: Option<Arc<AppSnapshot>>,
     poll_rx: Option<Receiver<UiEvent>>,
     action_rx: Option<Receiver<UiEvent>>,
     next_poll: Instant,
     notice: Option<(String, Color32, Instant)>,
-    allow_replace: bool,
-    pairing_port: Option<u16>,
+    pending_update: Option<PendingUpdate>,
+    more_open: bool,
     bundle_input: String,
     allow_stream_interrupt: bool,
-    allow_downgrade: bool,
     confirm: Option<ConfirmAction>,
 }
 
@@ -176,17 +183,15 @@ impl ManagerApp {
     pub fn new(backend: Arc<dyn Backend>) -> Self {
         Self {
             backend,
-            tab: Tab::Home,
             snapshot: None,
             poll_rx: None,
             action_rx: None,
             next_poll: Instant::now(),
             notice: None,
-            allow_replace: false,
-            pairing_port: None,
+            pending_update: None,
+            more_open: false,
             bundle_input: String::new(),
             allow_stream_interrupt: false,
-            allow_downgrade: false,
             confirm: None,
         }
     }
@@ -219,10 +224,7 @@ impl ManagerApp {
         self.action_rx = Some(rx);
         thread::spawn(move || {
             let res = backend.run_task(action);
-            let _ = tx.send(UiEvent::ActionDone {
-                result: res,
-                pairing_port: None,
-            });
+            let _ = tx.send(UiEvent::ActionDone(res));
         });
     }
 
@@ -234,18 +236,37 @@ impl ManagerApp {
         let backend = self.backend.clone();
         self.action_rx = Some(rx);
         thread::spawn(move || {
-            let mut port_out = None;
-            let res = backend.relay_request(req).map(|resp| match resp {
-                RelayIpcResponse::PairingOpened { port } => {
-                    port_out = Some(port);
-                    format!("无线配对窗口已开启（端口 {port}），请在电脑端发起连接。")
-                }
-                _ => ok_msg.to_owned(),
-            });
-            let _ = tx.send(UiEvent::ActionDone {
-                result: res,
-                pairing_port: port_out,
-            });
+            let res = backend.relay_request(req).map(|_| ok_msg.to_owned());
+            let _ = tx.send(UiEvent::ActionDone(res));
+        });
+    }
+
+    fn start_check_update(&mut self) {
+        if self.action_rx.is_some() {
+            return;
+        }
+        self.set_notice("正在检查更新…", AMBER);
+        let (tx, rx) = mpsc::channel();
+        let backend = self.backend.clone();
+        self.action_rx = Some(rx);
+        thread::spawn(move || {
+            let res = backend.check_update();
+            let _ = tx.send(UiEvent::UpdateChecked(res));
+        });
+    }
+
+    fn start_remote_update(&mut self, upd: PendingUpdate) {
+        if self.action_rx.is_some() {
+            return;
+        }
+        self.set_notice(format!("正在下载并验签升级 v{}…", upd.version), AMBER);
+        let (tx, rx) = mpsc::channel();
+        let backend = self.backend.clone();
+        let allow_interrupt = self.allow_stream_interrupt;
+        self.action_rx = Some(rx);
+        thread::spawn(move || {
+            let res = backend.install_remote_update(&upd.download_url, &upd.sha256, allow_interrupt);
+            let _ = tx.send(UiEvent::ActionDone(res));
         });
     }
 
@@ -257,9 +278,6 @@ impl ManagerApp {
                     self.snapshot = None;
                 }
                 Ok(UiEvent::Polled(snap)) => {
-                    if snap.relay.as_ref().is_none_or(|r| !r.pairing_open) {
-                        self.pairing_port = None;
-                    }
                     self.snapshot = Some(Arc::from(*snap));
                     self.poll_rx = None;
                 }
@@ -267,24 +285,50 @@ impl ManagerApp {
             }
         }
         if let Some(rx) = self.action_rx.as_ref() {
-            if let Ok(UiEvent::ActionDone {
-                result,
-                pairing_port,
-            }) = rx.try_recv()
-            {
-                match result {
-                    Ok(msg) => {
-                        if pairing_port.is_some() {
-                            self.pairing_port = pairing_port;
+            match rx.try_recv() {
+                Ok(UiEvent::ActionDone(res)) => {
+                    match res {
+                        Ok(msg) => {
+                            self.pending_update = None;
+                            self.set_notice(msg, GREEN);
                         }
-                        self.set_notice(msg, GREEN);
+                        Err(err) => self.set_notice(err, RED),
                     }
-                    Err(err) => self.set_notice(err, RED),
+                    self.action_rx = None;
+                    self.confirm = None;
+                    self.next_poll = Instant::now();
                 }
-                self.action_rx = None;
-                self.confirm = None;
-                self.poll_rx = None;
-                self.next_poll = Instant::now();
+                Ok(UiEvent::UpdateChecked(outcome)) => {
+                    match outcome {
+                        UpdateCheckResult::UpToDate { current } => {
+                            self.pending_update = None;
+                            self.set_notice(format!("已是最新版本（v{current}）。"), GREEN);
+                        }
+                        UpdateCheckResult::Available {
+                            version,
+                            download_url,
+                            sha256,
+                        } => {
+                            self.set_notice(format!("发现新版本 v{version}。"), GREEN);
+                            self.pending_update = Some(PendingUpdate {
+                                version,
+                                download_url,
+                                sha256,
+                            });
+                        }
+                        UpdateCheckResult::Unavailable(msg) => {
+                            self.set_notice(msg, MUTED);
+                        }
+                    }
+                    self.action_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.set_notice("后台任务异常中断。", RED);
+                    self.action_rx = None;
+                    self.confirm = None;
+                    self.next_poll = Instant::now();
+                }
+                _ => {}
             }
         }
         if Instant::now() >= self.next_poll {
@@ -293,125 +337,65 @@ impl ManagerApp {
         }
     }
 
-    fn render_home(&mut self, ui: &mut egui::Ui, busy: bool) {
+    fn render_body(&mut self, ui: &mut egui::Ui, busy: bool) {
         let Some(snap) = self.snapshot.clone() else {
             card(ui, |u| {
-                u.label(RichText::new("正在读取头显状态…").size(18.0).color(MUTED));
+                u.label(RichText::new("正在读取状态…").size(16.0).color(MUTED));
             });
             return;
         };
 
+        // 1. Interrupted maintenance task recovery banner (only if present).
         if let Some(active) = &snap.runner.active {
             card(ui, |u| {
-                u.horizontal(|h| {
+                u.horizontal_wrapped(|h| {
                     h.label(
                         RichText::new(format!(
-                            "检测到上次未完成的维护任务（{} · 阶段 {:?}）",
+                            "检测到上次未完成的维护任务（{} · {:?}）",
                             &active.task_id[..active.task_id.len().min(8)],
                             active.phase
                         ))
                         .color(AMBER)
                         .strong(),
                     );
-                    if action_btn(h, "继续恢复任务", 150.0, true, !busy) {
+                    if action_btn(h, "继续恢复", 120.0, true, false, !busy) {
                         self.start_runner_action(RunnerAction::Resume);
                     }
                 });
             });
         }
 
-        let health = derive_local_health(&snap.runner, snap.curl.as_ref());
+        // 2. Compact PCVR / local connection status card.
+        let paired_or_live = should_show_pc_card(&snap.peers, snap.relay.as_ref());
+        let paused = snap.relay.as_ref().is_some_and(|r| r.paused);
         card(ui, |u| {
-            u.horizontal(|h| {
-                h.label(RichText::new("本机追踪状态").size(15.0).color(MUTED));
-                h.add_space(12.0);
-                h.label(
-                    RichText::new(health.title())
-                        .size(22.0)
-                        .strong()
-                        .color(health_color(health)),
-                );
-            });
-            u.label(RichText::new(health.summary()).size(15.0).color(TEXT));
             if !snap.runner_reachable {
                 u.label(
-                    RichText::new(
-                        "未检测到本机 frame-task-runner，请先完成独立安装或检查组件路径。",
-                    )
-                    .size(14.0)
-                    .color(AMBER),
+                    RichText::new("未检测到本机 frame-task-runner，请在「更多维护」中修复或重装。")
+                        .color(AMBER),
                 );
+                return;
             }
-
-            if let Some(c) = &snap.curl {
-                let smooth = c
-                    .smoothing
-                    .map_or_else(|| "默认".into(), |v| format!("{v}%"));
-                let input_mode = if c.native4 {
-                    "四指原生 + 拇指电容"
-                } else {
-                    "五指电容"
-                };
-                u.label(
-                    RichText::new(format!(
-                        "输入源：{input_mode}  ·  平滑：{smooth}  ·  模式值：{}",
-                        c.mode
-                    ))
-                    .size(14.0)
-                    .color(MUTED),
-                );
-            }
-
-            u.add_space(6.0);
-            u.horizontal_wrapped(|h| {
-                if action_btn(h, "打开 VR 校准面板", 190.0, true, snap.runner.installed) {
-                    if let Err(err) = self.backend.launch_vr_calibration() {
-                        self.set_notice(err, RED);
-                    } else {
-                        self.set_notice("已请求打开 VR 十指校准面板。", GREEN);
-                    }
-                }
-                if snap.runner.installed {
-                    if snap.runner.disabled {
-                        if action_btn(h, "启用本地调校", 160.0, false, !busy) {
-                            self.start_runner_action(RunnerAction::Enable {
-                                allow_stream_interrupt: self.allow_stream_interrupt,
-                            });
-                        }
-                    } else if action_btn(h, "禁用本地调校", 160.0, false, !busy) {
-                        self.start_runner_action(RunnerAction::Disable {
-                            allow_stream_interrupt: self.allow_stream_interrupt,
-                        });
-                    }
-                }
-            });
-        });
-
-        // Local-first rule: hide PC card until paired or actively pairing/streaming.
-        if should_show_pc_card(&snap.peers, snap.relay.as_ref()) {
-            card(ui, |u| {
+            if paired_or_live {
                 let relay = snap.relay.as_ref();
                 let streaming = relay.is_some_and(|r| r.streaming);
-                let paused = relay.is_some_and(|r| r.paused);
-                u.horizontal(|h| {
-                    h.label(RichText::new("PCVR 手骨同步").size(15.0).color(MUTED));
-                    h.add_space(12.0);
-                    let (badge, color) = if !snap.relay_reachable {
-                        ("后台中继未运行", RED)
-                    } else if paused {
-                        ("已暂停 PC 同步（保留配对）", AMBER)
-                    } else if streaming {
-                        ("串流同步中", GREEN)
-                    } else {
-                        ("已配对 · 等待 Steam Link", MUTED)
-                    };
-                    h.label(RichText::new(badge).size(19.0).strong().color(color));
+                let (badge, color) = if !snap.relay_reachable {
+                    ("后台中继未运行", RED)
+                } else if paused {
+                    ("PC 同步已暂停", AMBER)
+                } else if streaming {
+                    ("PC 串流同步中", GREEN)
+                } else {
+                    ("已配对 · 等待 Steam Link", MUTED)
+                };
+                u.horizontal_wrapped(|h| {
+                    h.label(RichText::new(format!("● {badge}")).size(17.0).strong().color(color));
+                    if let Some(name) = relay.and_then(|r| r.pc_name.as_deref()) {
+                        h.label(RichText::new(format!("（{name}）")).color(TEXT));
+                    }
                 });
 
                 if let Some(r) = relay {
-                    if let Some(name) = &r.pc_name {
-                        u.label(RichText::new(format!("当前连接电脑：{name}")).color(TEXT));
-                    }
                     match aged_view(r, snap.sampled.elapsed()) {
                         TelemetryView::NoStream => {}
                         TelemetryView::Stale { age_ms } => {
@@ -420,370 +404,234 @@ impl ManagerApp {
                                 |ms| format!("{:.1} s", ms as f32 / 1000.0),
                             );
                             u.label(
-                                RichText::new(format!(
-                                    "遥测超时（{age_text}）· PC 状态未知，暂不显示陈旧频率。"
-                                ))
-                                .color(AMBER),
+                                RichText::new(format!("遥测超时（{age_text}），等待新样本。"))
+                                    .size(13.0)
+                                    .color(AMBER),
                             );
                         }
                         TelemetryView::Live {
-                            driver_label,
                             input_hz,
                             output_hz,
                             left_submit_hz,
                             right_submit_hz,
-                            received_mask,
-                            synced_mask,
-                            missed_window,
                             direct_relay,
-                            pc_addon_ver,
-                            steamvr_ver,
+                            ..
                         } => {
-                            u.label(RichText::new(driver_label).color(TEXT));
-                            egui::Grid::new("telemetry_grid").num_columns(2).show(u, |g| {
-                                g.label(RichText::new("头显输入频率").color(MUTED));
-                                g.monospace(input_hz);
-                                g.end_row();
-
-                                g.label(RichText::new("PC 插值输出（插值目标 100 Hz）").color(MUTED));
-                                g.monospace(output_hz);
-                                g.end_row();
-
-                                g.label(RichText::new("左手实际提交频率").color(MUTED));
-                                g.monospace(left_submit_hz);
-                                g.end_row();
-
-                                g.label(RichText::new("右手实际提交频率").color(MUTED));
-                                g.monospace(right_submit_hz);
-                                g.end_row();
-
-                                g.label(RichText::new("接收 / 同步掩码 · 漏拍").color(MUTED));
-                                g.monospace(format!(
-                                    "rx={received_mask} synced={synced_mask} missed={missed_window} direct={}",
-                                    u8::from(direct_relay)
-                                ));
-                                g.end_row();
-
-                                g.label(RichText::new("PC 加载项 / SteamVR").color(MUTED));
-                                g.monospace(format!("v{pc_addon_ver} / {steamvr_ver}"));
-                                g.end_row();
-                            });
+                            u.monospace(format!(
+                                "输入 {input_hz} · 输出 {output_hz} · 左/右实提交 {left_submit_hz} / {right_submit_hz} · direct={}",
+                                u8::from(direct_relay)
+                            ));
                         }
                     }
                 }
-
-                u.add_space(6.0);
-                u.horizontal_wrapped(|h| {
-                    if paused {
-                        if action_btn(
-                            h,
-                            "恢复 PC 同步",
-                            150.0,
-                            true,
-                            !busy && snap.relay_reachable,
-                        ) {
-                            self.start_relay_action(
-                                RelayIpcRequest::SetPaused { paused: false },
-                                "已恢复 PC 手骨同步。",
-                            );
-                        }
-                    } else if action_btn(
-                        h,
-                        "暂停 PC 同步",
-                        150.0,
-                        false,
-                        !busy && snap.relay_reachable,
-                    ) {
-                        self.start_relay_action(
-                            RelayIpcRequest::SetPaused { paused: true },
-                            "已暂停 PC 同步并清空电脑端旧手骨。",
-                        );
-                    }
-                    if action_btn(h, "管理已配对电脑", 160.0, false, true) {
-                        self.tab = Tab::PcPairing;
-                    }
-                });
-            });
-        } else {
-            card(ui, |u| {
-                u.horizontal(|h| {
-                    h.label(
-                        RichText::new(
-                            "纯一体机模式就绪。如需同步手骨到 PCVR，可随时添加配对电脑。",
-                        )
-                        .size(14.0)
+            } else {
+                u.label(
+                    RichText::new("● 纯一体机模式（未配对电脑）")
+                        .size(16.0)
+                        .color(TEXT),
+                );
+                u.label(
+                    RichText::new("如需同步手骨到 PCVR，在电脑端运行安装器即可自动配对。")
+                        .size(13.0)
                         .color(MUTED),
+                );
+            }
+        });
+
+        // 3. Available update banner (only if a newer release was discovered).
+        if let Some(upd) = self.pending_update.clone() {
+            card(ui, |u| {
+                u.horizontal_wrapped(|h| {
+                    h.label(
+                        RichText::new(format!("发现新版本 v{}", upd.version))
+                            .color(GREEN)
+                            .strong(),
                     );
-                    if action_btn(h, "连接电脑（无线配对）", 190.0, false, true) {
-                        self.tab = Tab::PcPairing;
+                    if action_btn(h, "下载并验签升级", 160.0, true, false, !busy) {
+                        self.start_remote_update(upd);
                     }
                 });
             });
         }
-    }
 
-    fn render_pc_pairing(&mut self, ui: &mut egui::Ui, busy: bool) {
-        let Some(snap) = self.snapshot.clone() else {
-            return;
-        };
-
-        card(ui, |u| {
-            u.label(
-                RichText::new("无线配对（无需 SSH · 独立于 Steam Link）")
-                    .size(18.0)
-                    .strong(),
-            );
-            u.label(
-                RichText::new("开启限时配对窗口后，在电脑端发起连接并核对双方显示的 6 位安全码。")
-                    .size(14.0)
-                    .color(MUTED),
-            );
-            u.checkbox(&mut self.allow_replace, "允许覆盖同一台电脑的已有配对");
-
-            let open = snap.relay.as_ref().is_some_and(|r| r.pairing_open);
-            let remaining = snap.relay.as_ref().map_or(0, |r| r.remaining_secs);
-            if open {
-                if let Some(port) = self.pairing_port {
-                    u.label(
-                        RichText::new(format!("当前配对监听端口：{port}"))
-                            .size(14.0)
-                            .color(GREEN),
-                    );
+        // 4. Primary actions row: VR calibration + Pause/Resume (when paired) + Check update.
+        ui.horizontal_wrapped(|h| {
+            if action_btn(
+                h,
+                "打开 VR 十指校准",
+                170.0,
+                true,
+                false,
+                snap.runner.installed,
+            ) {
+                match self.backend.launch_vr_calibration() {
+                    Ok(()) => self.set_notice("已请求打开 VR 十指校准面板。", GREEN),
+                    Err(err) => self.set_notice(err, RED),
                 }
             }
-
-            u.horizontal(|h| {
-                if open {
+            if paired_or_live {
+                if paused {
                     if action_btn(
                         h,
-                        &format!("关闭配对窗口（剩余 {remaining} s）"),
-                        240.0,
+                        "恢复 PC 同步",
+                        140.0,
+                        false,
                         false,
                         !busy && snap.relay_reachable,
                     ) {
-                        self.start_relay_action(RelayIpcRequest::ClosePairing, "配对窗口已关闭。");
+                        self.start_relay_action(
+                            RelayIpcRequest::SetPaused { paused: false },
+                            "已恢复 PC 手骨同步。",
+                        );
                     }
                 } else if action_btn(
                     h,
-                    "开启无线配对窗口（120 秒）",
-                    240.0,
-                    true,
+                    "暂停 PC 同步",
+                    140.0,
+                    false,
+                    false,
                     !busy && snap.relay_reachable,
                 ) {
                     self.start_relay_action(
-                        RelayIpcRequest::OpenPairing {
-                            ttl_secs: 120,
-                            allow_replace: self.allow_replace,
-                        },
-                        "无线配对窗口已开启。",
+                        RelayIpcRequest::SetPaused { paused: true },
+                        "已暂停 PC 同步并清空电脑端旧手骨。",
                     );
                 }
-            });
-
-            if let Some(pending) = snap.relay.as_ref().and_then(|r| r.pending.as_ref()) {
-                u.separator();
-                u.label(
-                    RichText::new(format!("收到电脑配对请求：{}", pending.pc_name))
-                        .size(17.0)
-                        .color(AMBER)
-                        .strong(),
-                );
-                u.label(
-                    RichText::new(format_sas_grouped(&pending.sas))
-                        .size(36.0)
-                        .monospace()
-                        .strong()
-                        .color(GREEN),
-                );
-                u.label(
-                    RichText::new("请确认电脑端显示完全相同的 6 位核对码后再点击确认。")
-                        .size(14.0)
-                        .color(MUTED),
-                );
-                u.horizontal(|h| {
-                    if action_btn(h, "核对一致 · 确认配对", 200.0, true, !busy) {
-                        self.start_relay_action(
-                            RelayIpcRequest::ConfirmPairing {
-                                session_id: pending.session_id.clone(),
-                                accept: true,
-                            },
-                            "已确认配对，等待双方完成落盘。",
-                        );
-                    }
-                    if action_btn(h, "拒绝", 120.0, false, !busy) {
-                        self.start_relay_action(
-                            RelayIpcRequest::ConfirmPairing {
-                                session_id: pending.session_id.clone(),
-                                accept: false,
-                            },
-                            "已拒绝此次配对请求。",
-                        );
-                    }
-                });
+            }
+            if action_btn(h, "检查更新", 120.0, false, false, !busy) {
+                self.start_check_update();
             }
         });
 
-        card(ui, |u| {
-            u.label(RichText::new("已配对电脑").size(17.0).strong());
-            if snap.peers.is_empty() {
-                u.label(RichText::new("当前没有已配对的电脑。").color(MUTED));
-            } else {
+        // 5. Paired PC compact unpair row (hidden when unpaired).
+        if !snap.peers.is_empty() {
+            card(ui, |u| {
                 for peer in &snap.peers {
                     u.horizontal(|h| {
+                        h.label(RichText::new("已配对电脑：").color(MUTED));
                         h.label(RichText::new(&peer.pc_name).strong());
-                        h.label(
-                            RichText::new(format!(
-                                "({}) · {}",
-                                paired_via_label(peer.paired_via),
-                                &peer.peer_id[..peer.peer_id.len().min(8)]
-                            ))
-                            .color(MUTED),
-                        );
-                        let confirm_key = ConfirmAction::RevokePeer(peer.peer_id.clone());
-                        let armed = self.confirm.as_ref() == Some(&confirm_key);
-                        let label = if armed {
-                            "确认吊销并断连"
-                        } else {
-                            "吊销"
-                        };
-                        if action_btn(h, label, 140.0, armed, !busy && snap.relay_reachable) {
-                            if armed {
-                                self.start_relay_action(
-                                    RelayIpcRequest::RevokePeer {
-                                        peer_id: peer.peer_id.clone(),
-                                    },
-                                    "已吊销配对并立即断开该电脑连接。",
-                                );
+                        h.with_layout(egui::Layout::right_to_left(egui::Align::Center), |r| {
+                            let confirm_key = ConfirmAction::RevokePeer(peer.peer_id.clone());
+                            let armed = self.confirm.as_ref() == Some(&confirm_key);
+                            let label = if armed { "确认取消配对" } else { "取消配对" };
+                            if action_btn(
+                                r,
+                                label,
+                                120.0,
+                                false,
+                                armed,
+                                !busy && snap.relay_reachable,
+                            ) {
+                                if armed {
+                                    self.start_relay_action(
+                                        RelayIpcRequest::RevokePeer {
+                                            peer_id: peer.peer_id.clone(),
+                                        },
+                                        "已取消配对并断开连接。",
+                                    );
+                                } else {
+                                    self.confirm = Some(confirm_key);
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        }
+
+        // 6. Collapsible low-frequency maintenance drawer.
+        ui.separator();
+        let toggle_label = if self.more_open {
+            "▾ 收起更多维护"
+        } else {
+            "▸ 更多维护（禁用 / 回退 / 卸载 / 本地包安装）"
+        };
+        if ui
+            .add(egui::Button::new(RichText::new(toggle_label).size(13.0).color(MUTED)).frame(false))
+            .clicked()
+        {
+            self.more_open = !self.more_open;
+        }
+
+        if self.more_open {
+            card(ui, |u| {
+                u.checkbox(&mut self.allow_stream_interrupt, "允许中断当前 Steam Link 串流");
+                u.horizontal_wrapped(|h| {
+                    if snap.runner.installed {
+                        if snap.runner.disabled {
+                            if action_btn(h, "启用本地调校", 130.0, false, false, !busy) {
+                                self.start_runner_action(RunnerAction::Enable {
+                                    allow_stream_interrupt: self.allow_stream_interrupt,
+                                });
+                            }
+                        } else if action_btn(h, "禁用本地调校", 130.0, false, false, !busy) {
+                            self.start_runner_action(RunnerAction::Disable {
+                                allow_stream_interrupt: self.allow_stream_interrupt,
+                            });
+                        }
+                        if action_btn(h, "修复安装", 110.0, false, false, !busy) {
+                            self.start_runner_action(RunnerAction::Repair {
+                                allow_stream_interrupt: self.allow_stream_interrupt,
+                            });
+                        }
+                    }
+
+                    match rollback_availability(&snap.runner) {
+                        RollbackAvailability::CanRollback { previous_short } => {
+                            let armed = self.confirm == Some(ConfirmAction::Rollback);
+                            let text = if armed {
+                                format!("确认回退 {previous_short}")
                             } else {
-                                self.confirm = Some(confirm_key);
+                                "回退上一版".into()
+                            };
+                            if action_btn(h, &text, 130.0, false, armed, !busy) {
+                                if armed {
+                                    self.start_runner_action(RunnerAction::Rollback {
+                                        allow_stream_interrupt: self.allow_stream_interrupt,
+                                    });
+                                } else {
+                                    self.confirm = Some(ConfirmAction::Rollback);
+                                }
                             }
                         }
-                    });
-                }
-            }
-        });
-    }
+                        RollbackAvailability::FirstInstallOnly => {
+                            let _ = action_btn(h, "首装无旧代可回退", 150.0, false, false, false);
+                        }
+                        RollbackAvailability::NotInstalled => {}
+                    }
 
-    fn render_maintenance(&mut self, ui: &mut egui::Ui, busy: bool) {
-        let Some(snap) = self.snapshot.clone() else {
-            return;
-        };
-
-        card(ui, |u| {
-            u.label(
-                RichText::new("离线安装 / 升级（验签分层包）")
-                    .size(17.0)
-                    .strong(),
-            );
-            u.horizontal(|h| {
-                h.label("安装包路径：");
-                h.add(
-                    egui::TextEdit::singleline(&mut self.bundle_input)
-                        .hint_text("/home/steamos/Downloads/FrameFingerTuning-ARM64.tar.gz")
-                        .desired_width(380.0),
-                );
-            });
-            u.horizontal(|h| {
-                h.checkbox(
-                    &mut self.allow_stream_interrupt,
-                    "允许中断当前 Steam Link 串流",
-                );
-                h.checkbox(&mut self.allow_downgrade, "允许降级到更低版本");
-            });
-            let can_install = !busy && !self.bundle_input.trim().is_empty();
-            if action_btn(u, "验证签名并安装 / 升级", 220.0, true, can_install) {
-                self.start_runner_action(RunnerAction::Install {
-                    bundle: PathBuf::from(self.bundle_input.trim()),
-                    allow_stream_interrupt: self.allow_stream_interrupt,
-                    allow_downgrade: self.allow_downgrade,
-                });
-            }
-        });
-
-        card(ui, |u| {
-            u.label(
-                RichText::new("离线维护、双轨回退与卸载")
-                    .size(17.0)
-                    .strong(),
-            );
-            u.label(
-                RichText::new(
-                    "删除下载包后仍可离线启用、禁用、修复、回退上一稳定版或卸载（保留十指校准）。",
-                )
-                .size(14.0)
-                .color(MUTED),
-            );
-            u.horizontal_wrapped(|h| {
-                if action_btn(
-                    h,
-                    "修复本地安装",
-                    150.0,
-                    false,
-                    !busy && snap.runner.installed,
-                ) {
-                    self.start_runner_action(RunnerAction::Repair {
-                        allow_stream_interrupt: self.allow_stream_interrupt,
-                    });
-                }
-
-                match rollback_availability(&snap.runner) {
-                    RollbackAvailability::CanRollback { previous_short } => {
-                        let armed = self.confirm == Some(ConfirmAction::Rollback);
-                        let text = if armed {
-                            format!("确认回退至 {previous_short}")
-                        } else {
-                            "回退上一稳定版".into()
-                        };
-                        if action_btn(h, &text, 190.0, armed, !busy) {
+                    if snap.runner.installed {
+                        let armed = self.confirm == Some(ConfirmAction::Uninstall);
+                        let text = if armed { "确认卸载（保留校准）" } else { "卸载插件" };
+                        if action_btn(h, text, 140.0, false, armed, !busy) {
                             if armed {
-                                self.start_runner_action(RunnerAction::Rollback {
+                                self.start_runner_action(RunnerAction::Uninstall {
                                     allow_stream_interrupt: self.allow_stream_interrupt,
                                 });
                             } else {
-                                self.confirm = Some(ConfirmAction::Rollback);
+                                self.confirm = Some(ConfirmAction::Uninstall);
                             }
                         }
                     }
-                    RollbackAvailability::FirstInstallOnly => {
-                        let _ = action_btn(h, "首装无旧代可回退", 180.0, false, false);
-                    }
-                    RollbackAvailability::NotInstalled => {}
-                }
+                });
 
-                if snap.runner.installed {
-                    let armed = self.confirm == Some(ConfirmAction::Uninstall);
-                    let text = if armed {
-                        "确认卸载（保留校准）"
-                    } else {
-                        "卸载插件"
-                    };
-                    if action_btn(h, text, 180.0, armed, !busy) {
-                        if armed {
-                            self.start_runner_action(RunnerAction::Uninstall {
-                                allow_stream_interrupt: self.allow_stream_interrupt,
-                            });
-                        } else {
-                            self.confirm = Some(ConfirmAction::Uninstall);
-                        }
+                u.separator();
+                u.horizontal(|h| {
+                    h.label(RichText::new("本地签名包：").size(13.0).color(MUTED));
+                    h.add(
+                        egui::TextEdit::singleline(&mut self.bundle_input)
+                            .hint_text("/home/steamos/Downloads/FrameFingerTuning-ARM64.tar.gz")
+                            .desired_width(290.0),
+                    );
+                    let can_install = !busy && !self.bundle_input.trim().is_empty();
+                    if action_btn(h, "验签安装", 100.0, false, false, can_install) {
+                        self.start_runner_action(RunnerAction::Install {
+                            bundle: PathBuf::from(self.bundle_input.trim()),
+                            allow_stream_interrupt: self.allow_stream_interrupt,
+                            allow_downgrade: false,
+                        });
                     }
-                }
-            });
-        });
-
-        if !snap.runner.tasks.is_empty() {
-            card(ui, |u| {
-                u.label(RichText::new("最近维护任务记录").size(16.0).strong());
-                for t in snap.runner.tasks.iter().take(5) {
-                    let short = &t.task_id[..t.task_id.len().min(8)];
-                    let err = t
-                        .error_code
-                        .as_deref()
-                        .map_or_else(String::new, |c| format!(" · err={c}"));
-                    u.monospace(format!(
-                        "{short}  {:?}  phase={:?}  status={:?}{err}",
-                        t.action, t.phase, t.status
-                    ));
-                }
+                });
             });
         }
     }
@@ -798,20 +646,20 @@ impl eframe::App for ManagerApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|h| {
                 h.label(
-                    RichText::new("Frame 指尖调校 · 管理中心")
-                        .size(24.0)
+                    RichText::new("Frame 指尖调校")
+                        .size(22.0)
                         .strong()
                         .color(GREEN),
                 );
                 h.with_layout(egui::Layout::right_to_left(egui::Align::Center), |r| {
-                    if action_btn(r, "维护与回退", 120.0, self.tab == Tab::Maintenance, true) {
-                        self.tab = Tab::Maintenance;
-                    }
-                    if action_btn(r, "电脑配对", 110.0, self.tab == Tab::PcPairing, true) {
-                        self.tab = Tab::PcPairing;
-                    }
-                    if action_btn(r, "总览", 90.0, self.tab == Tab::Home, true) {
-                        self.tab = Tab::Home;
+                    if let Some(snap) = &self.snapshot {
+                        let health = derive_local_health(&snap.runner, snap.curl.as_ref());
+                        r.label(
+                            RichText::new(format!("● {}", health.title()))
+                                .size(15.0)
+                                .strong()
+                                .color(health_color(health)),
+                        );
                     }
                 });
             });
@@ -821,24 +669,13 @@ impl eframe::App for ManagerApp {
                 .as_ref()
                 .filter(|(_, _, until)| Instant::now() < *until)
             {
-                ui.label(RichText::new(msg).color(*color).size(15.0));
+                ui.label(RichText::new(msg).color(*color).size(14.0));
             }
 
             ui.separator();
-            egui::ScrollArea::vertical().show(ui, |s| match self.tab {
-                Tab::Home => self.render_home(s, busy),
-                Tab::PcPairing => self.render_pc_pairing(s, busy),
-                Tab::Maintenance => self.render_maintenance(s, busy),
+            egui::ScrollArea::vertical().show(ui, |s| {
+                self.render_body(s, busy);
             });
-
-            ui.separator();
-            ui.label(
-                RichText::new(
-                    "提示：关闭本管理中心仅关闭此 2D 窗口，不会停止本机手骨修正或后台 PCVR 同步。",
-                )
-                .size(13.0)
-                .color(MUTED),
-            );
         });
     }
 }

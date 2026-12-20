@@ -61,11 +61,37 @@ impl RunnerAction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckResult {
+    UpToDate {
+        current: String,
+    },
+    Available {
+        version: String,
+        download_url: String,
+        sha256: String,
+    },
+    Unavailable(String),
+}
+
 pub trait Backend: Send + Sync {
     fn poll_snapshot(&self) -> AppSnapshot;
     fn run_task(&self, action: RunnerAction) -> Result<String, String>;
     fn relay_request(&self, req: RelayIpcRequest) -> Result<RelayIpcResponse, String>;
     fn launch_vr_calibration(&self) -> Result<(), String>;
+    fn check_update(&self) -> UpdateCheckResult {
+        UpdateCheckResult::Unavailable(
+            "在线检查更新接口已预留，当前可在「更多维护」选择本地签名包升级。".into(),
+        )
+    }
+    fn install_remote_update(
+        &self,
+        _url: &str,
+        _sha256: &str,
+        _allow_stream_interrupt: bool,
+    ) -> Result<String, String> {
+        Err("在线下载更新待后端接入，请在「更多维护」使用本地安装包。".into())
+    }
 }
 
 pub struct FrameBackend {
