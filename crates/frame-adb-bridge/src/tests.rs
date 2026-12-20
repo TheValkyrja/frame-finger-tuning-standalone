@@ -40,6 +40,7 @@ struct MockExec {
     captured_stdin: Mutex<Option<Vec<u8>>>,
     runner_exit: Option<i32>,
     receipt: String,
+    runner_sha: Option<String>,
 }
 
 impl Default for MockExec {
@@ -54,6 +55,7 @@ impl Default for MockExec {
             captured_stdin: Mutex::new(None),
             runner_exit: Some(0),
             receipt: String::new(),
+            runner_sha: None,
         }
     }
 }
@@ -79,7 +81,7 @@ impl AdbExecutor for MockExec {
         if args[2] == "features" {
             return Ok(CommandOutput {
                 exit_code: Some(0),
-                stdout: Zeroizing::new(b"cmd\nshell_v2\n".to_vec()),
+                stdout: Zeroizing::new(b"cmd\r\nshell_v2\r\nstat_v2\r\n".to_vec()),
             });
         }
         assert_eq!(&args[2..4], &["shell", "-T"]);
@@ -93,6 +95,12 @@ impl AdbExecutor for MockExec {
             return Ok(CommandOutput {
                 exit_code: Some(0),
                 stdout: Zeroizing::new(b"/tmp/frame-adb-deploy.test123\n".to_vec()),
+            });
+        }
+        if joined.contains("sha256sum") && joined.ends_with("/frame-task-runner") {
+            return Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: Zeroizing::new(self.runner_sha.clone().unwrap_or_default().into_bytes()),
             });
         }
         if joined.contains("sha256sum") {
@@ -304,6 +312,8 @@ fn distinguishes_native_steam_frame_host_from_lepton_android_and_root() {
 
     let bad_cases = [
         NATIVE_PROBE_OK.replace("android_prop=0\n", ""),
+        NATIVE_PROBE_OK.replace("runner_installed=1\n", ""),
+        NATIVE_PROBE_OK.replace("user_bus=1", "user_bus=unknown"),
         NATIVE_PROBE_OK.replace("lepton=0\n", ""),
         NATIVE_PROBE_OK.replace("android_prop=0", "android_prop=1"),
         NATIVE_PROBE_OK.replace("getprop=", "getprop=14"),
@@ -370,7 +380,12 @@ fn valid_bundle_deploys_and_streams_task_id() {
         Some("0123456789abcdef0123456789abcdef")
     );
     assert_eq!(mock.pushes.lock().unwrap().len(), 1);
+    let receipt = mock.receipt.clone();
+    let wrong_bundle = receipt.replace(&id, &"0".repeat(64));
+    let incomplete = receipt.replace("committed", "verifying");
     for line in [
+        &wrong_bundle[..],
+        &incomplete[..],
         "",
         r#"{"error":"verification"}"#,
         r#"{"task_id":"0123456789abcdef0123456789abcdef","status":"succeeded"}"#,
@@ -386,6 +401,24 @@ fn valid_bundle_deploys_and_streams_task_id() {
         )
         .is_err());
     }
+    mock.receipt = receipt;
+    mock.probe_reply = NATIVE_PROBE_OK.replace("runner_installed=1", "runner_installed=0");
+    mock.runner_sha = Some("0".repeat(64));
+    let deploy = |m: &MockExec| {
+        deploy_bundle(
+            m,
+            "SF2026USB001",
+            &archive,
+            keys,
+            DeployOptions::default(),
+            &mut |_| {},
+        )
+    };
+    assert!(matches!(deploy(&mock), Err(AdbError::RemoteHashMismatch)));
+    mock.runner_sha = Some(sha256_hex(b"# Frame Finger\nExec=__EXEC_PATH__\n"));
+    assert!(deploy(&mock).is_ok());
+    mock.runner_exit = Some(1);
+    assert!(deploy(&mock).is_err());
     drop(_guard);
     let _ = fs::remove_dir_all(&tmp);
 }

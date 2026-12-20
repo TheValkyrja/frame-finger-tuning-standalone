@@ -83,6 +83,11 @@ pub fn parse_probe_output(stdout: &str) -> Result<NativeHostInfo> {
         });
     }
 
+    if !matches!(get("runner_installed"), "0" | "1") || !matches!(get("user_bus"), "0" | "1") {
+        return Err(AdbError::NotNativeFrameHost {
+            reason: "incomplete_probe",
+        });
+    }
     Ok(NativeHostInfo {
         uid,
         home: home.to_owned(),
@@ -134,7 +139,7 @@ pub(crate) fn usb_transport(exec: &dyn AdbExecutor, serial: &str) -> Result<Stri
             .unwrap_or_default()
             .trim()
             .split([',', '\n'])
-            .any(|s| s == "shell_v2")
+            .any(|s| s.trim() == "shell_v2")
     {
         return Err(AdbError::InvalidInput("shell_v2"));
     }
