@@ -193,7 +193,7 @@ impl Updates {
         keys: Keys,
     ) -> Result<UpdateCheckResult, Error> {
         self.0.lock().map_err(|_| Error::Changed)?.take();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(25);
         let release: Release = serde_json::from_slice(&fetch.get(LATEST, META, false, deadline)?)
             .map_err(|_| Error::Assets)?;
         if release.draft || release.prerelease {

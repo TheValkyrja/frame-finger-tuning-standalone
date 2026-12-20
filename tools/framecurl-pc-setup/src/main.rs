@@ -132,8 +132,11 @@ fn run_action(action: Action, f: Form, tx: &Sender<Event>) -> Outcome {
             let choices: Vec<_> = frame_devkit_bridge::discover().into_iter().map(|ip| ip.to_string()).collect();
             let n = choices.len();
             let _ = tx.send(Event::Discovered(choices));
-            Ok(if n == 0 { "未发现开发主机服务，可手动填写头显局域网 IP。".into() }
-               else { format!("发现 {n} 台候选设备，请核对头显 IP。") })
+            Ok(match n {
+                0 => "未发现开发主机服务，可手动填写头显局域网 IP。".into(),
+                1 => "发现 1 台候选设备，请核对头显 IP 后继续。".into(),
+                _ => format!("发现 {n} 台候选设备，请核对并选择头显 IP。"),
+            })
         }
         Action::PcOnly => {
             let base = local_app_data()?;
@@ -358,6 +361,9 @@ impl App {
                         self.notice = Some((msg, color));
                     }
                     Ok(Event::Discovered(choices)) => {
+                        if choices.len() == 1 && self.form.manual_ip.trim().is_empty() {
+                            self.form.manual_ip = choices[0].clone();
+                        }
                         self.candidates = choices;
                     }
                     Ok(Event::Done(res)) => {
@@ -464,7 +470,14 @@ impl eframe::App for App {
                                         }
                                     });
                             }
-                            u.label(RichText::new("仅限可信局域网，首次连接将记录主机指纹。").size(12.0).color(AMBER));
+                            let bundle_ok = !self.form.archive.trim().is_empty()
+                                && Path::new(self.form.archive.trim()).is_file();
+                            let bundle_hint = if bundle_ok {
+                                "头显包已就绪 · 仅限可信局域网，首次连接记录主机指纹"
+                            } else {
+                                "未找到同目录头显包 · 仅限可信局域网"
+                            };
+                            u.label(RichText::new(bundle_hint).size(12.0).color(if bundle_ok { MUTED } else { AMBER }));
                         });
                     } else if self.headsets.is_empty() {
                         u.label(RichText::new("○ 未检测到头显").size(15.0).strong().color(AMBER));
@@ -671,8 +684,8 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([600.0, 470.0])
-            .with_min_inner_size([560.0, 420.0]),
+            .with_inner_size([600.0, 500.0])
+            .with_min_inner_size([560.0, 440.0]),
         ..Default::default()
     };
     eframe::run_native(
