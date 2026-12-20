@@ -1,0 +1,16 @@
+[package]
+name = "frame-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "frame-app"
+path = "src/main.rs"
+
+[dependencies]
+frame-protocol = { path = "../frame-protocol" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "=1.0.157"
+
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
