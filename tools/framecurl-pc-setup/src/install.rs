@@ -19,8 +19,24 @@ static PAYLOAD: (&[u8], &[u8]) = (
 #[cfg(not(feature = "embedded"))]
 static PAYLOAD: (&[u8], &[u8]) = (&[], &[]);
 
+// Check the PE signature, x86-64 machine type, and executable vs DLL role.
+// A debug build without embedded artifacts must never report readiness.
+fn valid_image(data: &[u8], dll: bool) -> bool {
+    if !data.starts_with(b"MZ") || data.len() < 64 {
+        return false;
+    }
+    let offset = u32::from_le_bytes(data[60..64].try_into().unwrap()) as usize;
+    let Some(pe) = data.get(offset..).and_then(|tail| tail.get(..26)) else {
+        return false;
+    };
+    let flags = u16::from_le_bytes([pe[22], pe[23]]);
+    pe.starts_with(b"PE\0\0\x64\x86")
+        && pe[24..26] == [0x0b, 0x02]
+        && flags & 2 != 0
+        && (flags & 0x2000 != 0) == dll
+}
 pub fn ready() -> bool {
-    PAYLOAD.0.starts_with(b"MZ") && PAYLOAD.1.starts_with(b"MZ") && PAYLOAD.0 != PAYLOAD.1
+    valid_image(PAYLOAD.0, true) && valid_image(PAYLOAD.1, false)
 }
 fn invalid() -> io::Error {
     io::Error::other("unexpected PC installation")
@@ -160,7 +176,13 @@ pub fn install(base: PathBuf) -> Result<&'static str, &'static str> {
                 .arg("adddriver")
                 .arg(root)
                 .output()?;
-            if !result.status.success() || !registered(&base, root)? {
+            if !result.status.success() || !matches!(registered(&base, root), Ok(true)) {
+                // Registration may have taken effect before the external command failed.
+                let _ = Command::new(&reg)
+                    .creation_flags(0x08000000)
+                    .arg("removedriver")
+                    .arg(root)
+                    .output();
                 return Err(invalid());
             }
         }
@@ -187,6 +209,18 @@ pub fn install(base: PathBuf) -> Result<&'static str, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_truncated_or_swapped_payloads() {
+        for bytes in [&b"MZ"[..], &[0xff; 64], &[0; 128]] {
+            assert!(!valid_image(bytes, true));
+        }
+        #[cfg(feature = "embedded")]
+        {
+            assert!(ready());
+            assert!(!valid_image(PAYLOAD.0, false));
+            assert!(!valid_image(PAYLOAD.1, true));
+        }
+    }
     #[test]
     fn sidecar_beside_driver_and_failed_registration_rolls_back() {
         let base = std::env::temp_dir().join(format!(

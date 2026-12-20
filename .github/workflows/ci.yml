@@ -89,7 +89,7 @@ jobs:
       - uses: actions/checkout@v4
         if: hashFiles('crates/framecurl-link-daemon/Cargo.toml') == ''
         with:
-          ref: a6db02454489c02087f2fff6bbfbc32644e96d8a
+          ref: a493d606904b2fb93eaf984dc478239f944caba8
           path: build/a4-source
           persist-credentials: false
       - name: Validate the Windows release with A2 and A4
