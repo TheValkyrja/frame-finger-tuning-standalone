@@ -29,4 +29,12 @@ inline bool save(const std::string& path,int value){
     if(ok&&std::rename(tmp.c_str(),path.c_str())==0)return true;
     unlink(tmp.c_str());return false;
 }
+inline bool loadFlag(const std::string& path){
+    std::ifstream in(path);
+    char flag;
+    return (in>>flag)&&flag=='1'&&(in>>std::ws).eof()&&!in.bad();
+}
+inline bool saveFlag(const std::string& path,bool flag){
+    return save(path,flag?1:0);
+}
 }

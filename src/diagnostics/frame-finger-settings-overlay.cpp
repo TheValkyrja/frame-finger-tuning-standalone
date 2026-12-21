@@ -44,8 +44,8 @@ constexpr const char* intentName="supervised-intent.txt";
 constexpr const char* statusName="supervised-status.txt";
 constexpr const char* brokerName="supervised-broker.txt";
 constexpr const char* requestTag="FRAME_VR_SUPERVISED_1";
-constexpr const char* trialDescription="LEFT PINKY manual, maximum 20s. Other fingers / learning: pending.";
-constexpr const char* trialButton="START LEFT PINKY - UP TO 20s";
+[[maybe_unused]] constexpr const char* trialDescription="LEFT PINKY manual, maximum 20s. Other fingers / learning: pending.";
+[[maybe_unused]] constexpr const char* trialButton="START LEFT PINKY - UP TO 20s";
 constexpr const char* startMessage="LEFT PINKY only, maximum 20s; heartbeat and PC OFF required.";
 #else
 constexpr const char* overlayKey="frame.finger.settings.preview";
@@ -53,8 +53,8 @@ constexpr const char* intentName="trial-intent.txt";
 constexpr const char* statusName="trial-status.txt";
 constexpr const char* brokerName="trial-broker.txt";
 constexpr const char* requestTag="FRAME_VR_TRIAL_1";
-constexpr const char* trialDescription="Live verification: LEFT PINKY manual (5s trial). Other fingers / learning: pending.";
-constexpr const char* trialButton="TEST LEFT PINKY - 5 SECONDS";
+[[maybe_unused]] constexpr const char* trialDescription="Live verification: LEFT PINKY manual (5s trial). Other fingers / learning: pending.";
+[[maybe_unused]] constexpr const char* trialButton="TEST LEFT PINKY - 5 SECONDS";
 constexpr const char* startMessage="LEFT PINKY only, maximum 5s. PC OFF confirmation required.";
 #endif
 volatile std::sig_atomic_t running=1;
@@ -230,8 +230,8 @@ int main(int argc,char** argv){
     }
     if(path.empty()||!std::filesystem::path(path).is_absolute())return 2;
     auto directory=std::filesystem::path(path).parent_path().string();
-#ifdef FRAME_CURL
     int curlMode=0,readyCurl=0,actualMode=0;
+#ifdef FRAME_CURL
     const auto modePath=directory+"/curl-mode.txt";
     {std::ifstream mf(modePath);if(!(mf>>curlMode)||curlMode<0||curlMode>30||(curlMode&3)==3)curlMode=0;}
     auto nextThumb=std::chrono::steady_clock::now();
@@ -347,6 +347,8 @@ int main(int argc,char** argv){
     const auto spreadPath=directory+"/spread.txt";
     int spreadAmount=finger_smoothing::load(spreadPath,finger_smoothing::initialSpread),savedSpread=spreadAmount;
     meterBus.setSpread(spreadAmount);
+    const auto spreadModePath=directory+"/spread-mode.txt";
+    bool spreadIndexOnly=finger_smoothing::loadFlag(spreadModePath);
     enum class Slider {None,Smoothing,Spread};
     auto dragging=Slider::None;
     auto sliderDevice=vr::k_unTrackedDeviceIndexInvalid;
@@ -515,7 +517,7 @@ int main(int argc,char** argv){
 #ifdef FRAME_UI_ALL_FINGERS_BETA
         const bool meterVisible=overlay->IsOverlayVisible(cleanup.main);
         if(!meterVisible&&dragging!=Slider::None)finishSlider();
-        if(meterVisible!=wasVisible){wasVisible=meterVisible;dirty=true;meterBus.visible(meterVisible);}
+        if(meterVisible!=wasVisible){buttons.clear();wasVisible=meterVisible;dirty=true;meterBus.visible(meterVisible);}
         if(meterVisible&&heartbeatNow>=nextDisplay){
             nextDisplay=heartbeatNow+std::chrono::milliseconds(15);
             live_meter::Samples nowSample{};uint64_t sampleAt=0;
@@ -727,6 +729,7 @@ int main(int argc,char** argv){
         }
         while(overlay->PollNextOverlayEvent(cleanup.main,&event,sizeof(event))){
             if(event.eventType==vr::VREvent_Quit){running=0;continue;}
+            if(!meterVisible)continue;
             if(event.eventType==vr::VREvent_MouseMove){
                 if(dragging!=Slider::None&&event.trackedDeviceIndex==sliderDevice)setSlider(event.data.mouse.x);
                 continue;
@@ -750,7 +753,7 @@ int main(int argc,char** argv){
             for(const auto& button:buttons)if(x>=button.x&&x<button.x+button.w&&y>=button.y&&y<button.y+button.h){
                 int action=button.action;
                 if((pairStep>=0||thumbCapture||batchPrepareUntil||fullTouchAt||!pendingLearnId.empty())&&action!=701){break;}
-                if(action==702){pairPage=!pairPage;noticeUntil={};pairDraft={};dirty=true;exitArmed=false;break;}
+                if(action==702){pairPage=!pairPage;noticeUntil={};pairDraft={};dirty=true;exitArmed=false;buttons.clear();break;}
                 if(action==703||action==704){
                     if(!(effectiveMode()&4))toast(chinese?cj("请先开启五指纯电容。","まず全指の静電容量検出をオンにしてください。"):"Enable all capacitive tracking first.");
                     else if(!pairReady())toast(chinese?cj("请先开启补偿，等待手柄输入。","まず補正をオンにして入力を待ってください。"):"Enable correction and wait for controllers.");
@@ -783,7 +786,7 @@ int main(int argc,char** argv){
                         (chinese?cj("分指修正已关闭，保留基础校准。","連動補正をオフにしました。基本調整は残ります。"):"Separation off. Basic calibration retained."));
                     break;
                 }
-                if(action==700){zeroDone=0;zeroCount=-1;zeroMiss.clear();quickPage=!quickPage;dirty=true;resetConfirmUntil.reset();exitArmed=false;break;}
+                if(action==700){zeroDone=0;zeroCount=-1;zeroMiss.clear();quickPage=!quickPage;dirty=true;resetConfirmUntil.reset();exitArmed=false;buttons.clear();break;}
                 if(action==701){
                     pairStep=-1;
                     if(batchPrepareUntil)batchPrepareUntil=false;
@@ -792,6 +795,13 @@ int main(int argc,char** argv){
                 }
                 if(action==102){if(!exitArmed||heartbeatNow>=noticeUntil){exitArmed=true;toast(chinese?cj("退出会停止手骨映射。再次点击退出，或直接收起面板继续使用。","終了すると補正が止まります。もう一度押して終了、またはパネルを閉じて続行します。"):"Quitting stops tracking. Click again to quit, or hide the dashboard to keep tracking.");break;}}
                 else exitArmed=false;
+#ifdef FRAME_CURL
+                if(action==406){
+                    if(!pairPage&&finger_smoothing::saveFlag(spreadModePath,!spreadIndexOnly))
+                        spreadIndexOnly=!spreadIndexOnly;
+                    dirty=true;buttons.clear();break;
+                }
+#endif
                 std::cout<<"SettingsUI: click action="<<action<<'\n'<<std::flush;
 #ifdef FRAME_UI_ALL_FINGERS_BETA
 #ifdef FRAME_COMPAT_OBSERVATION_UI
@@ -1007,7 +1017,7 @@ int main(int argc,char** argv){
                 if(action==100)profile.requested=!profile.requested;
                 else if(action==101){bool saved=frame_settings::saveFile(path,profile);message=saved?"Settings saved. Trial state is shown separately.":"Save failed; previous profile retained.";std::cout<<"SettingsUI: save="<<saved<<'\n'<<std::flush;dirty=true;break;}
                 else if(action==102){running=0;break;}
-                else {
+                else if(action>=0&&action<32){
                     auto& entry=profile.fingers[action/4];
                     switch(action%4){
                     case 0:entry.selected=!entry.selected;break;
@@ -1024,7 +1034,7 @@ int main(int argc,char** argv){
                         entry.dynamic=false;entry.selected=true;
                         break;
                     }}
-                }
+                }else break;
                 ++profileRevision;
 #ifdef FRAME_UI_ALL_FINGERS_BETA
                 batchResult.reset();
@@ -1358,8 +1368,8 @@ int main(int argc,char** argv){
             }
             cairo_restore(cr);
             if(!onlyMeters&&!pairPage&&!phase.busy){
-                guide::smoothingSlider(cr,chinese,smoothing,dragging==Slider::Smoothing);
-                guide::smoothingSlider(cr,chinese,spreadAmount,dragging==Slider::Spread,true);
+                guide::smoothingSlider(cr,buttons,chinese,smoothing,dragging==Slider::Smoothing);
+                guide::smoothingSlider(cr,buttons,chinese,spreadAmount,dragging==Slider::Spread,true,spreadIndexOnly);
             }
             if(!texture.update(cleanup.surface,onlyMeters,quickPage)){std::cerr<<"Could not update the panel texture\n";return 1;}
             auto result=texture.submit(*overlay,cleanup.main);

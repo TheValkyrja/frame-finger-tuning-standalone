@@ -11,6 +11,21 @@ int main(){
     char tmp[]="/tmp/fft-slider-XXXXXX";
     assert(mkdtemp(tmp));
     std::string path=std::string(tmp)+"/smoothing.txt";
+    const auto flag=std::string(tmp)+"/spread-mode.txt";
+    assert(!loadFlag(flag));
+    for(bool value:{true,false}){
+        assert(saveFlag(flag,value)&&loadFlag(flag)==value);
+        std::ifstream in(flag);
+        assert(in.get()==(value?'1':'0')&&in.get()=='\n'&&in.get()==EOF);
+    }
+    std::ofstream(flag)<<" \t1\r\n";
+    assert(loadFlag(flag));
+    for(auto invalid:{"","0","01","+1","2","-1","1 0","1x"}){
+        std::ofstream(flag)<<invalid;
+        assert(!loadFlag(flag));
+    }
+    assert(!saveFlag(flag+"/missing",true));
+    assert(unlink(flag.c_str())==0);
     assert(load(path)==initial&&load(path,initialSpread)==50);
     assert(!hit(left,y,spreadY)&&!hit(right,spreadY)&&hit(right,spreadY,spreadY));
     assert(setenv("XDG_RUNTIME_DIR",tmp,1)==0);

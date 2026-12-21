@@ -53,7 +53,7 @@ use std::{
     path::PathBuf,
     ptr,
     sync::{
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
         Mutex, OnceLock,
     },
     time::Instant,
@@ -120,6 +120,7 @@ pub extern "C" fn framecurl_hands(mask: u32) {
         }
     }
 }
+static SPREAD_INDEX_ONLY: AtomicBool = AtomicBool::new(false);
 static SPREAD: AtomicU32 = AtomicU32::new(50);
 #[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn framecurl_spread(percent: u32) {
@@ -378,6 +379,9 @@ pub unsafe extern "C" fn framecurl_frame() {
     apply_thumbs(ids);
     LEFT.store(ids[0], Release);
     RIGHT.store(ids[1], Release);
+    let index_only =
+        fs::read_to_string(home().join("spread-mode.txt")).is_ok_and(|s| s.trim() == "1");
+    SPREAD_INDEX_ONLY.store(index_only, Release);
     let mode = fs::read_to_string(home().join("curl-mode.txt"))
         .unwrap_or_default()
         .trim()
@@ -536,6 +540,7 @@ unsafe extern "C" fn smooth(this: P, h: u64, range: i32, bones: *const Bone, n: 
         &reference[side * 2 + 1],
         target,
         extra,
+        SPREAD_INDEX_ONLY.load(Acquire),
     );
     if let Some(old) = previous {
         for j in 0..2 {

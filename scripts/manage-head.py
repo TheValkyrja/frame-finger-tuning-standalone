@@ -370,7 +370,7 @@ def unregister():
 
 PROJECT = 'WhitefoxQAQ/frame-finger-tuning'
 CALIBRATION = ('preferences.txt','language.txt','dynamic-baselines.txt','thumb-space.txt',
-               'thumb-calibration.txt','finger-separation.txt','smoothing.txt','spread.txt')
+               'thumb-calibration.txt','finger-separation.txt','smoothing.txt','spread.txt','spread-mode.txt')
 RECEIPT = 'calibration-owner.json'
 
 def calibration_hashes():
@@ -415,6 +415,8 @@ def settings_plan():
     if 'preferences.txt' in keep and not valid_profile((STATE/'preferences.txt').read_bytes()):
         keep.remove('preferences.txt')
         trace('profile-reset')
+    if 'spread-mode.txt' in keep and (STATE/'spread-mode.txt').read_bytes().strip() not in (b'0',b'1'):
+        keep.remove('spread-mode.txt')
     for key in ('smoothing.txt','spread.txt'):
         if key in keep and not re.fullmatch(rb'(?:[0-9]{1,2}|100)',(STATE/key).read_bytes().strip()):
             keep.remove(key)

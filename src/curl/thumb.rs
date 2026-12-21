@@ -255,6 +255,7 @@ pub fn articulate(
     fist: &Hand,
     curl: [Option<f32>; 5],
     extra: [Option<f32>; 2],
+    index_only_spread: bool,
 ) {
     if let Some(ip) = extra[0] {
         if curl[0] != Some(ip) {
@@ -263,7 +264,12 @@ pub fn articulate(
         }
     }
     if let Some(x) = extra[1] {
-        fan(h, curl.map(|v| v.is_some()), (2. * x - 1.).clamp(-1., 1.));
+        let enabled = if index_only_spread {
+            [false, curl[1].is_some(), false, false, false]
+        } else {
+            curl.map(|v| v.is_some())
+        };
+        fan(h, enabled, (2. * x - 1.).clamp(-1., 1.));
     }
 }
 
@@ -320,10 +326,56 @@ mod tests {
                     &hand,
                     [Some(x as f32 / 10.); 5],
                     [None, Some(v)],
+                    false,
                 );
                 for j in 0..5 {
                     let i = 2 + j * 5;
                     assert!((angle(h[i], hand[i]) - (gain * FAN[j]).abs()).abs() < 0.005);
+                }
+            }
+        }
+    }
+    #[test]
+    fn index_spread_isolated_from_thumb_ip() {
+        use crate::filter::Bone;
+        for side in [-1., 1.] {
+            let open = [Bone {
+                pos: [0.02 * side, 0., 0., 1.],
+                q: [1., 0., 0., 0.],
+            }; 31];
+            let mut fist = open;
+            fist[4].q = [0.8, 0., 0., 0.6 * side];
+            for index in [None, Some(0.5)] {
+                let mut curl = [Some(0.); 5];
+                curl[1] = index;
+                for ip in [0., 0.3, 1.] {
+                    let mut baseline = open;
+                    articulate(&mut baseline, &open, &fist, curl, [Some(ip), None], true);
+                    assert_eq!(baseline[26] != open[26], ip != 0.);
+                    for strength in [0., 50., 100.] {
+                        for raw in [0., 0.5, 1.] {
+                            let spread = 0.5 + (raw - 0.5) * strength / 100.;
+                            let mut hand = open;
+                            articulate(
+                                &mut hand,
+                                &open,
+                                &fist,
+                                curl,
+                                [Some(ip), Some(spread)],
+                                true,
+                            );
+                            let bits = |b: Bone| (b.pos.map(f32::to_bits), b.q.map(f32::to_bits));
+                            let moves = index.is_some() && spread != 0.5;
+                            for i in 0..31 {
+                                assert_eq!(
+                                    bits(hand[i]) != bits(baseline[i]),
+                                    moves && matches!(i, 7 | 27),
+                                    "bone {i}"
+                                );
+                            }
+                            assert_eq!(hand[7].pos, baseline[7].pos);
+                        }
+                    }
                 }
             }
         }
@@ -338,7 +390,14 @@ mod tests {
         let mut fist = open;
         fist[4].q = [0.70710677, 0., 0., 0.70710677];
         let mut h = open;
-        articulate(&mut h, &open, &fist, [Some(0.); 5], [Some(1.), Some(1.)]);
+        articulate(
+            &mut h,
+            &open,
+            &fist,
+            [Some(0.); 5],
+            [Some(1.), Some(1.)],
+            false,
+        );
         assert!(valid(&h));
         assert_eq!(h[4].q, fist[4].q);
         assert!((angle(h[7], open[7]) - FAN[1]).abs() < 0.005);
@@ -369,7 +428,14 @@ mod tests {
         assert!(together[7].q[2] < 0. && together[22].q[2] > 0.);
         assert!(h[7].q[2] > 0. && h[22].q[2] < 0.);
         let mut closed = open;
-        articulate(&mut closed, &open, &fist, [Some(1.); 5], [None, Some(1.)]);
+        articulate(
+            &mut closed,
+            &open,
+            &fist,
+            [Some(1.); 5],
+            [None, Some(1.)],
+            false,
+        );
         for digit in 0..5 {
             let i = 2 + digit * 5;
             assert_eq!(closed[i].q, h[i].q);

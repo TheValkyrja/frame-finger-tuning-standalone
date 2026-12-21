@@ -31,11 +31,17 @@ inline void action(cairo_t* cr,std::vector<Button>& buttons,int id,double x,doub
  if(state==1)fit(cr,x+8,y+h/2+9,w-16,26,label,.045,.14,.15,true);
  else fit(cr,x+10,y+h/2+8,w-20,23,label,state<0?.59:.92,state<0?.66:.97,state<0?.70:.98,true);
 }
-inline void smoothingSlider(cairo_t* cr,bool zh,int percent,bool drag,bool spread=false){
+inline void smoothingSlider(cairo_t* cr,[[maybe_unused]] std::vector<Button>& buttons,bool zh,int percent,bool drag,bool spread=false,[[maybe_unused]] bool spreadIndexOnly=false){
  using namespace finger_smoothing;
  const double y=spread?spreadY:finger_smoothing::y;
  const double x=left+(right-left)*percent/100.;
  box(cr,26,y-32,1148,64,14,.09,.145,.19);
+#ifdef FRAME_CURL
+ if(spread){
+  const auto* label=spreadIndexOnly?(zh?cj("仅食指开合","人差し指のみ"):"Index only"):(zh?cj("五指开合","5指の開き"):"All fingers");
+  action(cr,buttons,406,36,y-22,158,44,label,spreadIndexOnly?2:0);
+ }else
+#endif
  fit(cr,46,y+8,152,24,spread?(zh?cj("手指开合","指の開き"):"Finger spread"):(zh?cj("手指平滑","指の平滑化"):"Smoothing"));
  fit(cr,194,y+9,92,27,std::to_string(percent)+"%",.38,.94,.78,true);
  fit(cr,275,y+7,48,18,"0",.70,.81,.90,true);

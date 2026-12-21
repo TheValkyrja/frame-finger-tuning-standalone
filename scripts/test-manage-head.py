@@ -185,7 +185,7 @@ class Lifecycle(unittest.TestCase):
                 self.assertTrue((m.ROOT/'keep.txt').exists())
     def test_project_upgrade_and_reinstall(self):
         self.run_action('install')
-        for n in m.CALIBRATION:(m.STATE/n).write_text(PROFILE if n=='preferences.txt' else '40' if n in ('smoothing.txt','spread.txt') else 'saved-'+n)
+        for n in m.CALIBRATION:(m.STATE/n).write_text(PROFILE if n=='preferences.txt' else '40' if n in ('smoothing.txt','spread.txt') else '1' if n=='spread-mode.txt' else 'saved-'+n)
         (m.STATE/'curl-mode.txt').write_text('5')
         expected=m.calibration_hashes()
         # Simulate a 0.5.3 selection with a missing release folder.
@@ -357,6 +357,30 @@ class Lifecycle(unittest.TestCase):
             self.run_action('uninstall')
             self.run_action('install')
             self.assertEqual(f.read_text(),str(n))
+
+    def test_spread_mode_migration(self):
+        self.run_action('install')
+        flag=m.STATE/'spread-mode.txt'
+        for value in (b'0',b' 1\n'):
+            flag.write_bytes(value)
+            (m.ROOT/'dashboard-launch').unlink()
+            self.run_action('install')
+            self.assertEqual(flag.read_bytes(),value)
+            self.run_action('uninstall')
+            self.run_action('install')
+            self.assertEqual(flag.read_bytes(),value)
+        self.run_action('uninstall')
+        flag.write_bytes(b'0')
+        self.run_action('install')
+        self.assertFalse(flag.exists())  # mismatched uninstall receipt
+        for value in (b'',b'01',b'+1',b'2',b'0 1',b'1\x00'):
+            flag.write_bytes(value)
+            keep,quarantine=m.settings_plan()
+            self.assertNotIn(flag.name,keep)
+            self.assertIn(flag.name,quarantine)
+        (m.ROOT/'dashboard-launch').unlink()
+        self.run_action('install')
+        self.assertFalse(flag.exists())
 
     def test_changed_language_keeps_other_files(self):
         self.run_action('install')
