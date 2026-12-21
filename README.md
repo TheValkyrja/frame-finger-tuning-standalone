@@ -55,9 +55,6 @@ After installation, the headset provides two complementary interfaces:
 ### 1. 2D Management Console (`Frame 指尖调校` / `Frame Finger Tuning`)
 - **Where to open**: Launch from the SteamOS desktop or application menu on the headset.
 - **What it does**: Inspect local driver & PC sync status, check and install signed online updates, pause/resume PC sync, unpair a PC, open **More Maintenance** (enable/disable, repair, rollback, uninstall, offline bundle install), and launch the VR calibration overlay with one click.
-- **Exit vs. Background**: Clicking **Exit** in the top-right expands into two buttons:
-  - **Run in Background**: Closes only the 2D console window while keeping the driver, calibration heartbeat, and relay active.
-  - **Quit App**: Stops finger tracking and closes the UI.
 
 ### 2. VR Ten-Finger Calibration Overlay (SteamVR Dashboard)
 - **Where to open**:

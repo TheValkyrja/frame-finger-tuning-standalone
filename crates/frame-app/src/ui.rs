@@ -177,7 +177,6 @@ pub struct ManagerApp {
     bundle_input: String,
     allow_stream_interrupt: bool,
     confirm: Option<ConfirmAction>,
-    exit_armed_until: Option<Instant>,
 }
 
 impl ManagerApp {
@@ -194,7 +193,6 @@ impl ManagerApp {
             bundle_input: String::new(),
             allow_stream_interrupt: false,
             confirm: None,
-            exit_armed_until: None,
         }
     }
 
@@ -660,12 +658,6 @@ impl eframe::App for ManagerApp {
         self.drain_events(ctx);
         ctx.request_repaint_after(Duration::from_millis(250));
         let busy = self.action_rx.is_some();
-        if self
-            .exit_armed_until
-            .is_some_and(|until| Instant::now() >= until)
-        {
-            self.exit_armed_until = None;
-        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|h| {
@@ -676,23 +668,6 @@ impl eframe::App for ManagerApp {
                         .color(GREEN),
                 );
                 h.with_layout(egui::Layout::right_to_left(egui::Align::Center), |r| {
-                    if self.exit_armed_until.is_some() {
-                        if action_btn(r, "退出应用", 96.0, false, true, !busy) {
-                            self.exit_armed_until = None;
-                            let _ = self.backend.stop_all_runtime();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        if action_btn(r, "后台运行", 96.0, true, false, !busy) {
-                            self.exit_armed_until = None;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    } else if action_btn(r, "退出", 72.0, false, false, !busy) {
-                        self.exit_armed_until = Some(Instant::now() + Duration::from_secs(6));
-                        self.set_notice(
-                            "点「后台运行」仅关闭本界面并保持追踪；点「退出应用」将停止映射并退出。",
-                            AMBER,
-                        );
-                    }
                     if let Some(snap) = &self.snapshot {
                         let health = derive_local_health(&snap.runner, snap.curl.as_ref());
                         r.label(

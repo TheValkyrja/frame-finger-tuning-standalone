@@ -78,9 +78,6 @@ pub trait Backend: Send + Sync {
     fn run_task(&self, action: RunnerAction) -> Result<String, String>;
     fn relay_request(&self, req: RelayIpcRequest) -> Result<RelayIpcResponse, String>;
     fn launch_vr_calibration(&self) -> Result<(), String>;
-    fn stop_all_runtime(&self) -> Result<(), String> {
-        Ok(())
-    }
     fn relaunch_self(&self) -> Result<(), String> {
         Err("当前环境不支持自动重启界面。".into())
     }
@@ -456,22 +453,6 @@ impl Backend for FrameBackend {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "启动 VR 校准面板失败。".to_owned())?;
-        Ok(())
-    }
-
-    fn stop_all_runtime(&self) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
-        {
-            use frame_task_runner::{linux::Linux, SystemOps};
-            let ops = Linux::new(&self.home)
-                .map_err(|_| "无法初始化系统控制接口。".to_owned())?;
-            let pids = ops
-                .running_panel_pids()
-                .map_err(|_| "无法检查校准面板进程。".to_owned())?;
-            for pid in pids {
-                let _ = ops.terminate_panel(pid);
-            }
-        }
         Ok(())
     }
 
