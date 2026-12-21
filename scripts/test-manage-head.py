@@ -450,4 +450,12 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(m.Problem,'registry'):self.run_action('install')
         self.assertEqual(self.registry.read_text(),'{broken')
         self.assertFalse(self.events)
+    def test_deferred_install_skips_steamvr_restart(self):
+        with patch.object(sys,'stdin',types.SimpleNamespace(buffer=io.BytesIO(package))):
+            reply=m.manage('install',True,checksum,restart=False)
+        self.assertEqual(reply['version'],m.VERSION)
+        self.assertFalse(reply['restarted'])
+        self.assertTrue(reply['deferred'])
+        self.assertEqual(self.restarts,0)
+        self.assertTrue((m.STATE/'pending-restart').is_file())
 if __name__=='__main__':unittest.main(verbosity=2)

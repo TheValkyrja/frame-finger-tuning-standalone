@@ -670,6 +670,7 @@ struct Desk {
     log: VecDeque<String>,
     opened: Instant,
     confirm: Option<&'static str>,
+    restart_prompt: Option<(bool, std::sync::mpsc::SyncSender<headset::RestartChoice>)>,
     preview: Option<PathBuf>,
     frames: usize,
 }
@@ -738,6 +739,7 @@ impl Desk {
                 Ok(Event::Step(s)) => self.record(s),
                 Ok(Event::Detail(s)) => self.record(&s),
                 Ok(Event::Version(v, disabled)) => self.set_version(v, disabled),
+                Ok(Event::ConfirmRestart { .. }) => {}
                 Ok(Event::Done(Ok(s))) => {
                     self.record(s);
                     return;
@@ -928,7 +930,11 @@ impl Desk {
                     self.note(t, AMBER);
                 }
                 Event::Version(v, disabled) => self.set_version(v, disabled),
+                Event::ConfirmRestart { streaming, reply } => {
+                    self.restart_prompt = Some((streaming, reply));
+                }
                 Event::Done(result) => {
+                    self.restart_prompt = None;
                     self.busy = None;
                     self.next = Instant::now();
                     self.pc_cache = pc_manage::Cache::default();
@@ -950,6 +956,7 @@ impl Desk {
                         && matches!(
                             t,
                             headset::RESTART
+                                | headset::DEFERRED
                                 | headset::PENDING
                                 | headset::PENDING_RESTART
                                 | pc_manage::LOCKED
@@ -1403,7 +1410,9 @@ impl eframe::App for Desk {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.add_enabled_ui(
-                            (self.busy.is_none() || self.page == 2) && self.confirm.is_none(),
+                            (self.busy.is_none() || self.page == 2)
+                                && self.confirm.is_none()
+                                && self.restart_prompt.is_none(),
                             |ui| match self.page {
                                 0 => self.home(ui),
                                 1 => self.help(ui),
@@ -1412,6 +1421,44 @@ impl eframe::App for Desk {
                         );
                     });
             });
+        if let Some((streaming, _)) = &self.restart_prompt {
+            let streaming = *streaming;
+            let mut picked = None;
+            e::Window::new(tr("确认操作"))
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .default_width(480.)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.set_max_width(480.);
+                    label(
+                        ui,
+                        if streaming {
+                            "头显正在 Steam Link 串流，立即重启头显 SteamVR 会中断游戏。"
+                        } else {
+                            "安装后将重启头显 SteamVR 以加载驱动更新，串流会中断。"
+                        },
+                        15.,
+                        AMBER,
+                    );
+                    ui.horizontal(|ui| {
+                        if button(ui, "重启 SteamVR", 148., true) {
+                            picked = Some(headset::RestartChoice::Restart);
+                        }
+                        if button(ui, "暂不重启", 120., false) {
+                            picked = Some(headset::RestartChoice::Defer);
+                        }
+                        if button(ui, "取消", 96., false) {
+                            picked = Some(headset::RestartChoice::Cancel);
+                        }
+                    });
+                });
+            if let Some(choice) = picked {
+                if let Some((_, reply)) = self.restart_prompt.take() {
+                    let _ = reply.send(choice);
+                }
+            }
+        }
         if let Some(act) = self.confirm {
             e::Window::new(tr("确认操作"))
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1591,6 +1638,7 @@ pub fn open(args: &[String]) -> io::Result<()> {
                 notice: None,
                 busy: None,
                 confirm: None,
+                restart_prompt: None,
                 preview,
                 frames: 0,
             };

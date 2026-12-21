@@ -558,6 +558,10 @@ def clean_install(tmp,permit,remove=False,verify=False):
                 restart_and_verify(remove)
                 (STATE/'pending-restart').unlink(missing_ok=True)
                 trace('heartbeat')
+            elif not remove:
+                save(STATE/'pending-restart',b'1')
+                if unit:
+                    require(call('systemctl','--user','enable',unit).returncode==0,'start')
             quarantine_settings(moved.get(STATE),uncertain)
         except Exception:
             trace('rollback')
@@ -592,7 +596,7 @@ def clean_install(tmp,permit,remove=False,verify=False):
         trace('cleaned')
         return bool(keep) if remove else True
 
-def manage(action,permit,expected):
+def manage(action,permit,expected,restart=True):
     supported()
     if action in ('query','inspect'):return inspect(action)
     require(action in ('install','disable','enable','uninstall'))
@@ -619,7 +623,7 @@ def manage(action,permit,expected):
     body=sys.stdin.buffer.read(16000000)
     require(hashlib.sha256(body).hexdigest()==expected,'archive')
     require(permit or not streaming(),'stream')
-    if not active():
+    if restart and not active():
         require(call('systemctl','--user','start','steamvr.service',timeout=55).returncode==0,'start')
         time.sleep(3)
     with tempfile.TemporaryDirectory(prefix='FrameSetup-') as tmp:
@@ -628,7 +632,8 @@ def manage(action,permit,expected):
         if action=='uninstall':
             kept=clean_install(tmp,permit,remove=True,verify=True)
         elif action=='install':
-            if not clean_install(tmp,permit,verify=True):return dict(version=VERSION,unchanged=True,refs_pending=reference_details())
+            if not clean_install(tmp,permit,verify=restart):return dict(version=VERSION,unchanged=True,refs_pending=reference_details())
+            if not restart:return dict(version=check_release()[1],restarted=False,deferred=True,kept=kept,refs_pending=reference_details())
         else:
             pending=STATE/'pending-restart'
             if not DISABLED.exists() and loaded(folder) and not pending.exists():return dict(version=version,unchanged=True,refs_pending=reference_details())
@@ -670,7 +675,7 @@ def main():
         return
     try:
         action,allow,digest_arg=sys.argv[1:]
-        reply=manage(action,allow=='confirmed',digest_arg)
+        reply=manage(action,allow in ('confirmed','deferred'),digest_arg,restart=allow!='deferred')
     except Problem as err:
         trace('manager',1,0,str(err))
         reply={'error':str(err)}
