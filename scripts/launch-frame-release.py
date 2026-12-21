@@ -54,7 +54,13 @@ for directory in (state / 'settings-ui', state / 'scalar-audit'):
         parser.error('State path must not contain symlinks')
     directory.mkdir(parents=True, exist_ok=True)
 with (state / 'settings-ui/session.lock').open('a') as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        req = state / 'settings-ui/show-panel.req'
+        if not req.is_symlink():
+            req.touch(exist_ok=True)
+        raise SystemExit(0)
     spec = importlib.util.spec_from_file_location('frame_session', release / 'frame-standalone-session.py')
     session = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(session)

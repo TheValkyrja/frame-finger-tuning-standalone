@@ -301,10 +301,15 @@ int main(int argc,char** argv){
         }
     } cleanup;
     cleanup.overlay=vr::VROverlay();auto overlay=cleanup.overlay;if(!overlay)return 1;
-    if(overlay->CreateDashboardOverlay(overlayKey,cj("Frame 指尖调校","Frame 指の調整"),&cleanup.main,&cleanup.iconHandle)!=0)return 1;
+    auto createOverlay=[&]()->bool{
+        if(overlay->CreateDashboardOverlay(overlayKey,cj("Frame 指尖调校","Frame 指の調整"),&cleanup.main,&cleanup.iconHandle)!=0)return false;
+        vr::HmdVector2_t scale{{float(width),float(height)}};
+        return overlay->SetOverlayWidthInMeters(cleanup.main,1.4f)==0
+            &&overlay->SetOverlayInputMethod(cleanup.main,vr::VROverlayInputMethod_Mouse)==0
+            &&overlay->SetOverlayMouseScale(cleanup.main,&scale)==0;
+    };
+    if(!createOverlay())return 1;
     if(!texture.initialize()){std::cerr<<"Could not initialize the panel texture\n";return 1;}
-    vr::HmdVector2_t scale{{float(width),float(height)}};
-    if(overlay->SetOverlayWidthInMeters(cleanup.main,1.4f)!=0||overlay->SetOverlayInputMethod(cleanup.main,vr::VROverlayInputMethod_Mouse)!=0||overlay->SetOverlayMouseScale(cleanup.main,&scale)!=0)return 1;
     cleanup.surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,width,height);cleanup.cr=cairo_create(cleanup.surface);
     if(cairo_surface_status(cleanup.surface)!=CAIRO_STATUS_SUCCESS||cairo_status(cleanup.cr)!=CAIRO_STATUS_SUCCESS)return 1;
 #ifdef FRAME_UI_ALL_FINGERS_BETA
@@ -361,7 +366,11 @@ int main(int argc,char** argv){
     auto zoneCfg=live_meter::zones(zonePath);
     const auto thumbPath=directory+"/thumb-calibration.txt";
     auto thumbs=live_meter::read(thumbPath);
-    bool quickPage=true,exitArmed=false,wasBusy=false;
+    bool quickPage=true,wasBusy=false;
+    std::optional<std::chrono::steady_clock::time_point> exitConfirmUntil;
+    int exitCountdown=0;
+    const auto showReqPath=directory+"/show-panel.req";
+    {std::error_code ec;std::filesystem::remove(showReqPath,ec);}
     int thumbCapture=0,thumbDone=0,singleRow=-1;
     int maxRow=-1;
     int zeroCount=-1,fullCount=-1;
@@ -513,7 +522,7 @@ int main(int argc,char** argv){
     while(running&&(duration==0||std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<duration)){
         auto heartbeatNow=std::chrono::steady_clock::now();
 #ifdef FRAME_UI_ALL_FINGERS_BETA
-        const bool meterVisible=overlay->IsOverlayVisible(cleanup.main);
+        const bool meterVisible=cleanup.main?overlay->IsOverlayVisible(cleanup.main):false;
         if(!meterVisible&&dragging!=Slider::None)finishSlider();
         if(meterVisible!=wasVisible){wasVisible=meterVisible;dirty=true;meterBus.visible(meterVisible);}
         if(meterVisible&&heartbeatNow>=nextDisplay){
@@ -600,6 +609,14 @@ int main(int argc,char** argv){
         if(resetConfirmUntil&&(!meterVisible||heartbeatNow>=*resetConfirmUntil)){
             resetConfirmUntil.reset();dirty=true;
         }
+        if(exitConfirmUntil){
+            if(!meterVisible||heartbeatNow>=*exitConfirmUntil){
+                exitConfirmUntil.reset();exitCountdown=0;dirty=true;
+            }else{
+                const int remain=std::max(1,int(std::chrono::ceil<std::chrono::seconds>(*exitConfirmUntil-heartbeatNow).count()));
+                if(remain!=exitCountdown){exitCountdown=remain;dirty=true;}
+            }
+        }
         if(fullTouchAt){
             if(!meterVisible||!fullTouchReady()){
                 fullTouchAt=false;thumbCapture=0;thumbDone=0;
@@ -620,6 +637,18 @@ int main(int argc,char** argv){
 #ifdef FRAME_UI_ALL_FINGERS_BETA
         if(heartbeatNow>=nextHousekeeping){
             nextHousekeeping=heartbeatNow+std::chrono::milliseconds(meterVisible?60:250);
+            {
+                std::error_code ec;
+                const auto st=std::filesystem::symlink_status(showReqPath,ec);
+                if(!ec&&std::filesystem::is_regular_file(st)){
+                    std::filesystem::remove(showReqPath,ec);
+                    if(!cleanup.main){
+                        if(!createOverlay()){running=0;break;}
+                        iconReady=false;dirty=true;
+                    }
+                    show=true;
+                }
+            }
             std::ifstream issueFile(directory+"/startup-issue.txt");std::string issue;
             std::getline(issueFile,issue);
             if(issue!="RESTART_REQUIRED"&&issue!="START_FAILED")issue.clear();
@@ -725,7 +754,14 @@ int main(int argc,char** argv){
             if(latest=="STOPPED"||latest=="ERROR")trialPending=false;
             if(latest!=trialStatus){trialStatus=latest;dirty=true;}
         }
-        while(overlay->PollNextOverlayEvent(cleanup.main,&event,sizeof(event))){
+        if(!cleanup.main){
+            if(auto* vrSys=vr::VRSystem()){
+                while(vrSys->PollNextEvent(&event,sizeof(event))){
+                    if(event.eventType==vr::VREvent_Quit){running=0;}
+                }
+            }
+        }
+        while(cleanup.main&&overlay->PollNextOverlayEvent(cleanup.main,&event,sizeof(event))){
             if(event.eventType==vr::VREvent_Quit){running=0;continue;}
             if(event.eventType==vr::VREvent_MouseMove){
                 if(dragging!=Slider::None&&event.trackedDeviceIndex==sliderDevice)setSlider(event.data.mouse.x);
@@ -750,7 +786,7 @@ int main(int argc,char** argv){
             for(const auto& button:buttons)if(x>=button.x&&x<button.x+button.w&&y>=button.y&&y<button.y+button.h){
                 int action=button.action;
                 if((pairStep>=0||thumbCapture||batchPrepareUntil||fullTouchAt||!pendingLearnId.empty())&&action!=701){break;}
-                if(action==702){pairPage=!pairPage;noticeUntil={};pairDraft={};dirty=true;exitArmed=false;break;}
+                if(action==702){pairPage=!pairPage;noticeUntil={};pairDraft={};dirty=true;exitConfirmUntil.reset();exitCountdown=0;break;}
                 if(action==703||action==704){
                     if(!(effectiveMode()&4))toast(chinese?cj("请先开启五指纯电容。","まず全指の静電容量検出をオンにしてください。"):"Enable all capacitive tracking first.");
                     else if(!pairReady())toast(chinese?cj("请先开启补偿，等待手柄输入。","まず補正をオンにして入力を待ってください。"):"Enable correction and wait for controllers.");
@@ -783,15 +819,25 @@ int main(int argc,char** argv){
                         (chinese?cj("分指修正已关闭，保留基础校准。","連動補正をオフにしました。基本調整は残ります。"):"Separation off. Basic calibration retained."));
                     break;
                 }
-                if(action==700){zeroDone=0;zeroCount=-1;zeroMiss.clear();quickPage=!quickPage;dirty=true;resetConfirmUntil.reset();exitArmed=false;break;}
+                if(action==700){zeroDone=0;zeroCount=-1;zeroMiss.clear();quickPage=!quickPage;dirty=true;resetConfirmUntil.reset();exitConfirmUntil.reset();exitCountdown=0;break;}
                 if(action==701){
                     pairStep=-1;
                     if(batchPrepareUntil)batchPrepareUntil=false;
                     if(fullTouchAt)fullTouchAt=false;
                     thumbCapture=0;thumbDone=0;toast(chinese?cj("本次校准已取消，保留原值。","測定をキャンセルしました。前の値を保持します。"):"Calibration cancelled. Previous settings kept.");break;
                 }
-                if(action==102){if(!exitArmed||heartbeatNow>=noticeUntil){exitArmed=true;toast(chinese?cj("退出会停止手骨映射。再次点击退出，或直接收起面板继续使用。","終了すると補正が止まります。もう一度押して終了、またはパネルを閉じて続行します。"):"Quitting stops tracking. Click again to quit, or hide the dashboard to keep tracking.");break;}}
-                else exitArmed=false;
+                if(action==107&&exitConfirmUntil){
+                    exitConfirmUntil.reset();exitCountdown=0;
+                    if(cleanup.main){overlay->ClearOverlayTexture(cleanup.main);overlay->DestroyOverlay(cleanup.main);cleanup.main=0;}
+                    if(cleanup.iconHandle){overlay->ClearOverlayTexture(cleanup.iconHandle);overlay->DestroyOverlay(cleanup.iconHandle);cleanup.iconHandle=0;}
+                    iconReady=false;show=false;buttons.clear();break;
+                }
+                if(action==102){
+                    if(!exitConfirmUntil||heartbeatNow>=*exitConfirmUntil){
+                        exitConfirmUntil=heartbeatNow+std::chrono::seconds(5);exitCountdown=5;dirty=true;break;
+                    }
+                    exitConfirmUntil.reset();exitCountdown=0;
+                }else if(exitConfirmUntil){exitConfirmUntil.reset();exitCountdown=0;dirty=true;}
                 std::cout<<"SettingsUI: click action="<<action<<'\n'<<std::flush;
 #ifdef FRAME_UI_ALL_FINGERS_BETA
 #ifdef FRAME_COMPAT_OBSERVATION_UI
@@ -1057,7 +1103,7 @@ int main(int argc,char** argv){
         }
 #endif
         if(previousMessage!=message){previousMessage=message;noticeUntil=heartbeatNow+std::chrono::seconds(5);dirty=true;}
-        if(noticeUntil!=guide::Time{}&&heartbeatNow>=noticeUntil){noticeUntil={};exitArmed=false;dirty=true;}
+        if(noticeUntil!=guide::Time{}&&heartbeatNow>=noticeUntil){noticeUntil={};dirty=true;}
         const bool notifying=heartbeatNow<noticeUntil;
         const bool calibrationBusy=pairStep>=0||thumbCapture||fullTouchAt||batchPrepareUntil||!pendingLearnId.empty();
         const bool prep=(fullTouchAt&&heartbeatNow<fullDeadline)||(pairStep>=0&&heartbeatNow<pairAt)||bool(batchPrepareUntil)||(thumbCapture&&heartbeatNow<thumbAt);
@@ -1065,7 +1111,7 @@ int main(int argc,char** argv){
         const auto phase=guide::progress(heartbeatNow,captureAt,calibrationBusy,prep,batchPrepareUntil?3000.:2000.);
         if(calibrationBusy!=wasBusy){dirty=true;wasBusy=calibrationBusy;}
         if(calibrationBusy){partialDirty=false;if(heartbeatNow>=nextProgress){dirty=true;nextProgress=heartbeatNow+std::chrono::milliseconds(90);}}
-        if((dirty||partialDirty)&&(meterVisible||!iconReady)){
+        if(cleanup.main&&(dirty||partialDirty)&&(meterVisible||!iconReady)){
             const bool onlyMeters=partialDirty&&!dirty&&iconReady;
             auto cr=cleanup.cr;cairo_save(cr);
             if(!onlyMeters){cairo_set_source_rgb(cr,.047,.075,.106);cairo_paint(cr);buttons.clear();}
@@ -1104,6 +1150,10 @@ int main(int argc,char** argv){
                 else if(((action==606||action==616)&&zoneCfg[(action-600)/10].enabled)||(action==401&&(effectiveMode()&3))||(action==402&&(effectiveMode()&4))||(action==403&&(curlMode&8)))cairo_set_source_rgb(cr,.04,.36,.33);
 #endif
                 else if(action==208)cairo_set_source_rgb(cr,.08,.38,.32);
+#ifdef FRAME_UI_ALL_FINGERS_BETA
+                else if(action==107)cairo_set_source_rgb(cr,.08,.33,.28);
+                else if(action==102&&exitConfirmUntil)cairo_set_source_rgb(cr,.24,.15,.18);
+#endif
                 else cairo_set_source_rgb(cr,.14,.22,.31);
                 cairo_fill(cr);
                 guide::fit(cr,x+4,y+h/2+7,w-8,action==208?22:18,localized(label),.94,.96,1.,true);
@@ -1299,8 +1349,14 @@ int main(int argc,char** argv){
 #endif
 #ifdef FRAME_UI_ALL_FINGERS_BETA
             button(403,630,290,105,autoLaunch?"STEAMVR AUTO-START: ON":"STEAMVR AUTO-START: OFF");
-            button(706,630,270,106,"中文 / EN / 日本語");
-            button(989,630,181,102,exitArmed?(chinese?cj("确认退出","終了を確定"):"Confirm quit"):(chinese?cj("退出应用","アプリを終了"):"Quit app"));
+            if(exitConfirmUntil){
+                const auto suffix=" ("+std::to_string(std::max(1,exitCountdown))+")";
+                button(706,630,226,107,(chinese?cj("后台运行","バックグラウンド"):"Background")+suffix);
+                button(944,630,226,102,(chinese?cj("退出应用","アプリを終了"):"Quit app")+suffix);
+            }else{
+                button(706,630,270,106,"中文 / EN / 日本語");
+                button(989,630,181,102,chinese?cj("退出应用","アプリを終了"):"Quit app");
+            }
             cairo_set_source_rgb(cr,.073,.103,.146);
             cairo_rectangle(cr,16,710,1178,133);cairo_fill(cr);
             #ifdef FRAME_CURL
@@ -1375,7 +1431,7 @@ int main(int argc,char** argv){
             }
             meterBus.painted(liveStamp);dirty=false;partialDirty=false;
         }
-        if(show){overlay->ShowDashboard(overlayKey);show=false;}
+        if(show&&cleanup.main){overlay->ShowDashboard(overlayKey);show=false;}
         std::this_thread::sleep_until(heartbeatNow+std::chrono::milliseconds(meterVisible?16:75));
     }
     if(dragging!=Slider::None)finishSlider();
