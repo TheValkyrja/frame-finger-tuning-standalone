@@ -32,6 +32,75 @@ impl Channel {
         }
     }
 }
+// Bindings are serialized on the driver control thread. A callback must
+// obtain its generation BEFORE forwarding, even if a handle gets reused.
+struct BumperClick {
+    handle: AtomicU64,
+    state: AtomicU64, // generation in high bits, pressed in bit 0
+}
+impl BumperClick {
+    fn bind(&self, handle: u64) {
+        if handle != 0 && self.handle.load(Acquire) == handle {
+            return;
+        }
+        self.handle.store(0, Release);
+        let next = (self.state.load(Relaxed) & !1).wrapping_add(2);
+        self.state.store(next, Release);
+        self.handle.store(handle, Release);
+    }
+    fn pressed(&self) -> bool {
+        self.state.load(Acquire) & 1 != 0
+    }
+}
+static BUMPER_CLICK: [BumperClick; 64] = [const {
+    BumperClick {
+        handle: AtomicU64::new(0),
+        state: AtomicU64::new(0),
+    }
+}; 64];
+
+#[cfg_attr(not(test), no_mangle)]
+pub extern "C" fn framecurl_bind_bumper_click(id: u32, handle: u64) {
+    if (1..64).contains(&id) {
+        BUMPER_CLICK[id as usize].bind(if handle >> 32 == id as u64 { handle } else { 0 });
+    }
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub extern "C" fn framecurl_bumper_ticket(handle: u64) -> u64 {
+    let Some(slot) = BUMPER_CLICK.get((handle >> 32) as usize) else {
+        return 0;
+    };
+    let generation = slot.state.load(Acquire) & !1;
+    if handle != 0 && slot.handle.load(Acquire) == handle {
+        generation
+    } else {
+        0
+    }
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub extern "C" fn framecurl_bumper_click(handle: u64, pressed: bool, generation: u64) {
+    let Some(slot) = BUMPER_CLICK.get((handle >> 32) as usize) else {
+        return;
+    };
+    if generation != 0 && handle != 0 && slot.handle.load(Acquire) == handle {
+        // A stale completion cannot change a slot cleared or rebound mid-call.
+        let _ = slot.state.compare_exchange(
+            generation | (!pressed as u64),
+            generation | pressed as u64,
+            AcqRel,
+            Acquire,
+        );
+    }
+}
+
+pub fn clear_clicks() {
+    for slot in &BUMPER_CLICK {
+        slot.bind(0);
+    }
+}
+
 static BANK: [[Channel; N]; 64] = [const { [const { Channel::fresh() }; N] }; 64];
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn framecurl_register(id: u32, h: u64, path: S) {
@@ -63,6 +132,7 @@ pub fn clear_device(id: u32) {
     let Some(bank) = BANK.get(id as usize) else {
         return;
     };
+    BUMPER_CLICK[id as usize].bind(0);
     for ch in bank {
         ch.handle.store(0, Release);
         ch.value.store(u32::MAX, Relaxed);
@@ -211,8 +281,15 @@ pub fn from_input(id: usize, mode: u32, native: Option<[Option<f32>; 4]>) -> Lev
     let mut target = [None; 5];
     if mode & 3 != 0 {
         for j in 0..2 {
-            target[j + 1] =
-                mapped[j + 1].map(|c| poses::value(c, a[j + 13].unwrap_or(0.), mode & 3 == 2));
+            target[j + 1] = mapped[j + 1].map(|c| {
+                let press = a[j + 13].unwrap_or(0.);
+                if j == 0 && mode & 3 == 2 {
+                    let bumper = a[15].map(|b| calibrated(ranges[1], b));
+                    poses::index_hybrid(c, press, bumper, BUMPER_CLICK[id].pressed())
+                } else {
+                    poses::value(c, press, mode & 3 == 2)
+                }
+            });
         }
     }
     if mode & 4 != 0 {
@@ -271,8 +348,11 @@ mod tests {
         assert_eq!(index_contact(Some(0.4), None), Some(0.4));
         assert_eq!(index_contact(Some(0.6), Some(0.6)), Some(0.6));
     }
+    // reset() and the compensation switch affect all device IDs.
+    pub(super) static GLOBAL: Mutex<()> = Mutex::new(());
     #[test]
     fn sides_and_modes() {
+        let _lock = GLOBAL.lock().unwrap();
         let id = 32;
         let h = 32u64 << 32;
         for (i, (key, v)) in [
@@ -581,5 +661,108 @@ mod tests {
         reset();
         assert_eq!(levels(32, 13).extra, [None; 2]);
         assert_eq!(targets(32, 9), [None; 5]);
+    }
+}
+
+#[cfg(test)]
+mod bumper_tests {
+    use super::*;
+    #[test]
+    fn hybrid_sample_lifecycle() {
+        let _lock = super::tests::GLOBAL.lock().unwrap();
+        let id = 41;
+        let h = (id as u64) << 32;
+        let click = h + 9;
+        let bind = |handle| framecurl_bind_bumper_click(id, handle);
+        let press = |v| framecurl_bumper_click(click, v, framecurl_bumper_ticket(click));
+        let get = |mode| levels(id as usize, mode);
+        bind(click);
+        press(true);
+        assert_eq!(get(2).target[1], None);
+        for (i, path) in [
+            c"/input/capsense/trigger",
+            c"/input/capsense/bumper",
+            c"/input/trigger/value",
+            c"/input/capsense/grip",
+            c"/input/grip/value",
+        ]
+        .iter()
+        .enumerate()
+        {
+            unsafe {
+                framecurl_register(id, h + i as u64 + 1, path.as_ptr());
+            }
+            framecurl_sample(h + i as u64 + 1, [0.1, 0.2, 0., 0.5, 0.75][i]);
+        }
+        framecurl_window(id, 1, 0.2, 0.8);
+        framecurl_compensation(true);
+        assert_eq!(get(2).target[1], Some(1.));
+        press(false);
+        assert_eq!(get(2).target[1], Some(0.));
+        framecurl_sample(h + 2, 0.8);
+        let before = get(14);
+        let caps = status(id);
+        assert_eq!(before.target[1], Some(0.8));
+        assert_eq!(before.target[2], Some(poses::value(0.5, 0.75, true)));
+        press(true);
+        bind(click);
+        for mode in [2, 14] {
+            let after = get(mode);
+            assert_eq!(after.target[1], Some(1.));
+            assert_eq!(after.target[2], before.target[2]);
+            assert_eq!(after.raw, before.raw);
+            assert_eq!(after.input, before.input);
+            assert_eq!(after.extra[1], before.extra[1]);
+        }
+        assert_eq!(caps, status(id));
+        framecurl_sample(h + 2, 0.5);
+        assert_eq!(get(0).target, [None; 5]);
+        assert_eq!(get(13).target[1], Some(0.5));
+        assert_eq!(
+            from_input(id as usize, 30, Some([Some(0.2); 4])).target[1],
+            Some(0.)
+        );
+        let stale = framecurl_bumper_ticket(click);
+        bind(0);
+        bind(click);
+        framecurl_bumper_click(click, true, stale);
+        assert_eq!(get(2).target[1], Some(0.4));
+        press(true);
+        bind(click + 1);
+        press(true);
+        assert_eq!(get(14).target[1], Some(0.4));
+        bind(click);
+        press(true);
+        clear_device(id);
+        assert_eq!(framecurl_bumper_ticket(click), 0);
+        bind(click);
+        assert!(!BUMPER_CLICK[id as usize].pressed());
+        press(true);
+        reset();
+        assert!(!BUMPER_CLICK[id as usize].pressed());
+    }
+    #[test]
+    fn hybrid_filter_uses_existing_curl_axis() {
+        for amount in [0, 40] {
+            let mut tracking = smoothing::Tracking::default();
+            let mut step = |pressed, dt| {
+                let mut values = [None; 5];
+                values[1] = Some(poses::index_hybrid(1., 0., Some(1.), pressed));
+                tracking.apply(&mut values, &mut None, dt, amount);
+                values[1].unwrap()
+            };
+            assert_eq!(step(false, 0.), 0.8);
+            let first = step(true, 0.01);
+            if amount == 0 {
+                assert_eq!(first, 1.)
+            } else {
+                assert!(first > 0.8 && first < 1.)
+            }
+            for _ in 0..100 {
+                step(true, 0.01);
+            }
+            assert_eq!(step(true, 0.01), 1.);
+            assert_eq!(step(false, 0.15), 0.8);
+        }
     }
 }

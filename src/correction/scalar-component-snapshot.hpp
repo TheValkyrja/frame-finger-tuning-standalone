@@ -15,11 +15,21 @@ struct ComponentDescription {
     std::string path;
     uint32_t units=0;
     uint64_t nodeAddress=0;
+    bool isBoolean=false;
     bool operator==(const ComponentDescription& other)const{
-        return handle==other.handle&&path==other.path&&units==other.units&&nodeAddress==other.nodeAddress;
+        return handle==other.handle&&path==other.path&&units==other.units&&nodeAddress==other.nodeAddress&&isBoolean==other.isBoolean;
     }
 };
-struct Snapshot {bool valid=false;std::vector<ComponentDescription> components;};
+struct Snapshot {
+    bool valid=false;
+    std::vector<ComponentDescription> components,optionalBooleans;
+};
+// No production type until the runtime node type, 005 ABI and both hands'
+// press/release behavior have been verified together. Tests use a synthetic type.
+#if defined(FRAME_CURL) && defined(FRAME_VERIFIED_BUMPER_TYPE)
+inline constexpr uint32_t kBooleanType=FRAME_VERIFIED_BUMPER_TYPE;
+static_assert(kBooleanType!=2);
+#endif
 // Version-specific read-only map decoder. Reader must return false on unmapped,
 // partial or out-of-range reads. Never dereference the runtime addresses directly.
 template<class Reader>
@@ -57,6 +67,18 @@ Snapshot snapshotOnce(Reader& reader,uint64_t backend,uint32_t device){
         auto owner=deviceFromComponent(key);
         if(!owner||*owner!=device||key<=branch.low||key>=branch.high)return {};
         pending.push_back({right,key,branch.high});pending.push_back({left,branch.low,key});
+#if defined(FRAME_CURL) && defined(FRAME_VERIFIED_BUMPER_TYPE)
+        if(type==kBooleanType){
+            constexpr char click[]="/input/bumper/click";
+            uint64_t length=0,text=0;
+            char path[sizeof click]{};
+            if(read64(node+48,length)&&length==sizeof(click)-1&&read64(node+40,text)&&
+               text>=4096&&text<=UINT64_MAX-sizeof click&&reader.read(text,path,sizeof path)&&
+               !std::memcmp(path,click,sizeof click))
+                out.optionalBooleans.push_back({key,click,0,node,true});
+            continue;
+        }
+#endif
         if(type!=2)continue;
         uint64_t text=0,length=0;
         if(!read64(node+40,text)||!read64(node+48,length)||length>128||!text)return {};
@@ -88,12 +110,15 @@ Snapshot stableSnapshot(Reader& reader,uint64_t backend,uint32_t device){
     if(!first.valid)return {};
     auto second=snapshotOnce(reader,backend,device);
     if(!second.valid||first.components!=second.components)return {};
+    if(second.optionalBooleans.size()!=1||first.optionalBooleans!=second.optionalBooleans)
+        second.optionalBooleans.clear();
     return second;
 }
 // Last stored value, not an UpdateScalar event or a sensor timestamp. This
 // runtime stores its post-normalization scalar at component node+116.
 template<class Reader>
 bool storedScalar(Reader& reader,const ComponentDescription& description,float& value){
+    if(description.isBoolean)return false;
     auto node=description.nodeAddress;
     if(!node||node>UINT64_MAX-256||description.path.size()>128)return false;
     uint64_t handle=0,text=0,length=0;uint32_t type=0,units=0,bits=0,again=0;

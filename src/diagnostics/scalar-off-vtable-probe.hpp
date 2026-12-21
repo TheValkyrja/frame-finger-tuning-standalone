@@ -5,7 +5,7 @@
 #include "frame-runtime-profile.hpp"
 #include "../correction/scalar-activity-label.hpp"
 #pragma once
-// Replaces one shared scalar vtable slot after authorization. The experimental
+// Owns the scalar slot and an optional click observer after authorization. The experimental
 // path initially forwards unchanged; only a separate verified activation permits correction.
 #include "self-memory-reader.hpp"
 #include "../correction/readonly-slot-transaction.hpp"
@@ -53,6 +53,19 @@ struct ResidentState {
     std::shared_ptr<TargetSet> targets;
 };
 inline ResidentState resident;
+#if defined(FRAME_CURL) && defined(FRAME_COMPAT_OBSERVATION_UI)
+extern "C" void framecurl_bind_bumper_click(uint32_t,uint64_t);
+extern "C" uint64_t framecurl_bumper_ticket(uint64_t);
+extern "C" void framecurl_bumper_click(uint64_t,bool,uint64_t);
+using BooleanUpdate=int32_t(*)(void*,uint64_t,bool,double);
+inline std::atomic<BooleanUpdate> originalBool{nullptr};
+inline int32_t updateBool(void* receiver,uint64_t component,bool value,double offset){
+    const auto ticket=framecurl_bumper_ticket(component);
+    const auto result=originalBool.load(std::memory_order_acquire)(receiver,component,value,offset);
+    if(!result&&ticket)framecurl_bumper_click(component,value,ticket);
+    return result;
+}
+#endif
 inline void countUpdate(uint64_t handle,int32_t result){
     resident.total.fetch_add(1,std::memory_order_relaxed);
     auto targets=std::atomic_load(&resident.targets);
@@ -139,14 +152,56 @@ class Probe {
 #ifdef FRAME_COMPAT_OBSERVATION_UI
     bool restartRequired_=false;
     bool experimentalResident_=false;
+#ifdef FRAME_CURL
+    std::unique_ptr<frame_scalar::ReadonlySlotTransaction> boolTransaction;
+    void* boolPage=nullptr;
+    std::array<uint64_t,2> bound{};
+    bool protectBool(bool writable){
+        return mprotect(boolPage,pageSize,PROT_READ|(writable?PROT_WRITE:0))==0;
+    }
+    bool attachBool(uintptr_t table,uintptr_t entry){
+        // The caller verified the original 005 entries in structuralCheck.
+        // Recheck provenance and use a distinct page even if both happen to share one.
+        Dl_info owner{};
+        if(!entry||!dladdr(reinterpret_cast<void*>(entry),&owner)||!owner.dli_fname||
+           std::strcmp(owner.dli_fname,"/opt/steamvr/bin/linuxarm64/vrserver")||
+           !readonlyPage(table+8,boolPage))return false;
+        auto fn=reinterpret_cast<BooleanUpdate>(entry);
+        auto previous=originalBool.load(std::memory_order_acquire);
+        if(previous&&previous!=fn)return false; // cached callbacks retain their original
+        auto candidate=std::make_unique<frame_scalar::ReadonlySlotTransaction>(
+            reinterpret_cast<uintptr_t*>(table+8),entry,reinterpret_cast<uintptr_t>(&updateBool));
+        originalBool.store(fn,std::memory_order_release);
+        bool opened=false;
+        auto change=[&](bool writable){
+            const bool ok=protectBool(writable);
+            if(writable&&ok)opened=true;
+            return ok;
+        };
+        auto result=candidate->install(change);
+        if(result==frame_scalar::SlotResult::Changed){
+            boolTransaction=std::move(candidate);
+            return true;
+        }
+        if(opened&&result==frame_scalar::SlotResult::ProtectionFailure){
+            auto restored=candidate->restoreBounded(change,true);
+            if(!restoredSlot(restored))restartRequired_=true;
+        }
+        return false;
+    }
+    static bool restoredSlot(frame_scalar::SlotResult result){
+        return result==frame_scalar::SlotResult::Changed||result==frame_scalar::SlotResult::AlreadyOriginal;
+    }
+#endif
 #endif
     std::chrono::steady_clock::time_point deadline{};
     bool protect(bool writable){return mprotect(page,pageSize,PROT_READ|(writable?PROT_WRITE:0))==0;}
-    bool readonlyPage(uintptr_t address){
+    bool readonlyPage(uintptr_t address){return readonlyPage(address,page);}
+    bool readonlyPage(uintptr_t address,void*& target){
         FILE* maps=fopen("/proc/self/maps","r");if(!maps)return false;
         char line[1024]{};bool found=false;
         pageSize=static_cast<size_t>(sysconf(_SC_PAGESIZE));
-        if(!pageSize||(pageSize&(pageSize-1))){fclose(maps);return false;}
+        if(pageSize<sizeof(uintptr_t)||(pageSize&(pageSize-1))||address%alignof(uintptr_t)||address>UINTPTR_MAX-pageSize){fclose(maps);return false;}
         auto base=address&~(static_cast<uintptr_t>(pageSize)-1);
         while(fgets(line,sizeof(line),maps)){
             unsigned long low=0,high=0;char permissions[5]{};
@@ -154,12 +209,23 @@ class Probe {
                 found=!std::strcmp(permissions,"r--p");break;
             }
         }
-        fclose(maps);page=reinterpret_cast<void*>(base);return found;
+        fclose(maps);target=reinterpret_cast<void*>(base);return found;
     }
 public:
     bool active()const{return attached;}
 #ifdef FRAME_COMPAT_OBSERVATION_UI
     bool restartRequired()const{return restartRequired_;}
+#ifdef FRAME_CURL
+    ~Probe(){if(transaction||boolTransaction)stop();}
+    bool observingBool()const{return bool(boolTransaction);}
+    void bindClicks(std::array<uint64_t,2> next){
+        if(!attached||!boolTransaction||restartRequired_)next={};
+        for(auto old:bound)if(old&&old!=next[0]&&old!=next[1])
+            framecurl_bind_bumper_click(uint32_t(old>>32),0);
+        for(auto h:next)if(h)framecurl_bind_bumper_click(uint32_t(h>>32),h);
+        bound=next;
+    }
+#endif
 #endif
 #ifdef FRAME_SCALAR_ALL_FINGERS_BETA
     void renewVerifiedObserver(){if(attached)deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);}
@@ -176,7 +242,8 @@ public:
     // Caller must re-run the complete structural classifier and finger census
     // immediately before calling. Attaching does not permit correction.
     bool beginObservation(uintptr_t table,uintptr_t entry,uint64_t session,
-                          const frame_observation::Handles& handles,std::function<void(const char*)> logger){
+                          const frame_observation::Handles& handles,std::function<void(const char*)> logger,
+                          [[maybe_unused]] uintptr_t boolEntry=0){
         if(attached||restartRequired_||!table||!entry||!readonlyPage(table+24))return false;
         log=std::move(logger);
         if(experimentalResident_){
@@ -201,6 +268,12 @@ public:
         const auto result=transaction->install([&](bool writable){return protect(writable);});
         attached=result==frame_scalar::SlotResult::Changed;
         if(!attached){stop(result==frame_scalar::SlotResult::ProtectionFailure);return false;}
+#if defined(FRAME_CURL) && defined(FRAME_VERIFIED_BUMPER_TYPE)
+        if(!attachBool(table,boolEntry)){
+            log("FrameCompat: bumper click unavailable");
+            if(restartRequired_){stop();return false;}
+        }
+#endif
         log("FrameCompat: observation attached; all scalar calls pass through");
         return true;
     }
@@ -258,6 +331,17 @@ public:
 #ifdef FRAME_COMPAT_OBSERVATION_UI
     void stop(bool protectionUncertain=false){
         experimentalLease.store(0,std::memory_order_release);
+#ifdef FRAME_CURL
+        bindClicks({});
+        if(boolTransaction){
+            auto rc=boolTransaction->restoreBounded([&](bool writable){return protectBool(writable);});
+            boolTransaction.reset();
+            if(!restoredSlot(rc)){
+                restartRequired_=true;
+                if(log)log("FrameCompat: click slot restore failed; restart required");
+            }
+        }
+#endif
 #else
     void stop(){
 #endif
@@ -272,7 +356,7 @@ public:
         auto result=transaction->restoreBounded([&](bool writable){return protect(writable);},protectionUncertain);
         transaction.reset();
         attached=false;
-        restartRequired_=result!=frame_scalar::SlotResult::Changed&&result!=frame_scalar::SlotResult::AlreadyOriginal;
+        restartRequired_|=result!=frame_scalar::SlotResult::Changed&&result!=frame_scalar::SlotResult::AlreadyOriginal;
 #else
         auto result=transaction->restore([&](bool writable){return protect(writable);});
 #endif

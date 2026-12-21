@@ -19,7 +19,11 @@ fn ms() -> u64 {
 #[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn framecurl_live(active: bool) {
     if active {
-        SESSION.store(ms() + 650, Release);
+        let now = ms();
+        if SESSION.load(Acquire) <= now {
+            channels::clear_clicks();
+        }
+        SESSION.store(now + 650, Release);
     } else if SESSION.swap(0, AcqRel) != 0 {
         thumb::clear(0);
         thumb::clear(1);
@@ -371,6 +375,8 @@ pub unsafe extern "C" fn framecurl_frame() {
         .enumerate()
     {
         if old != ids[side] {
+            channels::framecurl_bind_bumper_click(old, 0);
+            channels::framecurl_bind_bumper_click(ids[side], 0);
             METER_TIME[side].store(0, Release);
             thumb::clear(side);
         }

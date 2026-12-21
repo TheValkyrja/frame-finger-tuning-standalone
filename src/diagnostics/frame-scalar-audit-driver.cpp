@@ -454,7 +454,8 @@ class Provider final:public vr::IServerTrackedDeviceProvider {
     void structuralCensus(frame_compat_check::Facts& f
 #ifdef FRAME_COMPAT_OBSERVATION_UI
         , frame_observation::Handles* handles=nullptr, std::array<std::string,8>* owners=nullptr,
-          std::array<std::optional<frame_beta::Binding>,8>* bindings=nullptr
+          std::array<std::optional<frame_beta::Binding>,8>* bindings=nullptr,
+          std::array<uint64_t,2>* clicks=nullptr
 #endif
     ){
         if(!host||!properties)return;
@@ -467,6 +468,10 @@ class Provider final:public vr::IServerTrackedDeviceProvider {
             SelfMemoryReader reader;auto snapshot=frame_scalar::stableSnapshot(reader,f.backend,index);auto after=owner(container);
             if(!snapshot.valid||before.serial!=after.serial||before.role!=after.role){f.censusStable=false;continue;}
             const unsigned side=after.role==vr::TrackedControllerRole_LeftHand?0:1;
+#ifdef FRAME_COMPAT_OBSERVATION_UI
+            if(clicks&&snapshot.optionalBooleans.size()==1)
+                (*clicks)[side]=snapshot.optionalBooleans.front().handle;
+#endif
             for(const auto& component:snapshot.components){
                 #ifdef FRAME_CURL
                 if(component.units==0)framecurl_register(index,component.handle,component.path.c_str());
@@ -546,7 +551,7 @@ class Provider final:public vr::IServerTrackedDeviceProvider {
             experimentalUi=ui.session;
             frame_off_probe::allFingers.off();
             frame_off_probe::allFingers.configure(initialBindings,atAttach);
-            if(offProbe.beginObservation(experimentalTable,experimentalEntry,experimentalUi,experimentalHandles,log))
+            if(offProbe.beginObservation(experimentalTable,experimentalEntry,experimentalUi,experimentalHandles,log,facts.slots[1]))
                 structuralStatus="observing 0";
             else structuralStatus=offProbe.restartRequired()?"restore_failed restart_required":"rejected attach_failed";
             return;
@@ -559,10 +564,11 @@ class Provider final:public vr::IServerTrackedDeviceProvider {
         frame_compat_check::Facts facts;facts.backend=experimentalBackend;
         Handles handles{};std::array<std::string,8> owners{};
         std::array<std::optional<frame_beta::Binding>,8> bindings{};
+        std::array<uint64_t,2> clicks{};
         if(fresh&&reader.read(object,&table,8)&&table==experimentalTable&&
            reader.read(table+24,&entry,8)&&entry==reinterpret_cast<uintptr_t>(&frame_off_probe::update)&&
            reader.read(object+16,&backendNow,8)&&backendNow==experimentalBackend)
-            structuralCensus(facts,&handles,&owners,&bindings);
+            structuralCensus(facts,&handles,&owners,&bindings,&clicks);
         frame_compat_check::Result census;
         bool validHands=frame_compat_check::liveCensus(facts,census)==frame_compat_check::Reason::None;
         for(unsigned i=0;i<handles.size();++i)
@@ -588,6 +594,14 @@ class Provider final:public vr::IServerTrackedDeviceProvider {
         #ifdef FRAME_CURL
         framecurl_hands(restore ? 0u : (handles[0]?1u:0u)|(handles[4]?2u:0u));
         framecurl_live(!restore&&enabled&&fresh);
+        // A displaced optional callback cannot deliver a reliable release.
+        uintptr_t clickEntry=0;
+        if(!validHands||restore||!enabled||!fresh||!offProbe.observingBool()||
+           !reader.read(table+8,&clickEntry,8)||clickEntry!=reinterpret_cast<uintptr_t>(&frame_off_probe::updateBool))
+            clicks={};
+        for(unsigned side=0;side<2;++side)
+            if((clicks[side]>>32)!=(handles[4*side]>>32))clicks[side]=0;
+        offProbe.bindClicks(clicks);
 #endif
         if(restore){
             offProbe.stop();
@@ -656,7 +670,8 @@ class Provider final:public vr::IServerTrackedDeviceProvider {
 #endif
 #ifdef FRAME_SCALAR_CANDIDATE_SHADOW
     std::chrono::steady_clock::time_point nextShadow{};
-    uint64_t shadowTicks=0,shadowMaxUs=0;
+    uint64_t shadowTicks=0;
+    [[maybe_unused]] uint64_t shadowMaxUs=0;
     void collectShadow(std::chrono::steady_clock::time_point now){
 #ifdef FRAME_SCALAR_ALL_FINGERS_BETA
         std::array<std::optional<frame_beta::Binding>,8> bindings;std::array<unsigned,8> counts{};
