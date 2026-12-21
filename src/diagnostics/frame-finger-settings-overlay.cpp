@@ -341,6 +341,10 @@ int main(int argc,char** argv){
         if(!rc)rc=overlay->SetOverlayWidthInMeters(h.main,1.4f);
         if(!rc)rc=overlay->SetOverlayInputMethod(h.main,vr::VROverlayInputMethod_Mouse);
         if(!rc)rc=overlay->SetOverlayMouseScale(h.main,&scale);
+        if(!rc){
+            const auto closeFlag=overlay->SetOverlayFlag(h.main,vr::VROverlayFlags_EnableControlBarClose,true);
+            if(closeFlag)tracePanel("controlBarClose",int(closeFlag));
+        }
         tracePanel("createOverlay",int(rc));
         return !rc;
     };
@@ -551,6 +555,14 @@ int main(int argc,char** argv){
         }else message="Learning request failed.";
     };
 #endif
+    auto hidePanel=[&](const char* reason){
+        if(wake.hidden)return;
+        exitMenu.cancel();
+        wake.hide();
+        cleanup.release(*overlay);
+        iconReady=false;show=false;waitingVisible=false;buttons.clear();
+        tracePanel(reason,0);
+    };
     const char* fingers[]{"INDEX","MIDDLE","RING","PINKY"};
     while(running&&(duration==0||std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<duration)){
         auto heartbeatNow=std::chrono::steady_clock::now();
@@ -559,6 +571,11 @@ int main(int argc,char** argv){
             vr::VREvent_t global{};
             while(system->PollNextEvent(&global,sizeof(global))){
                 if(global.eventType==vr::VREvent_Quit)running=0;
+                else if(global.eventType==vr::VREvent_OverlayClosed&&!wake.hidden&&
+                        ((cleanup.main&&global.data.overlay.overlayHandle==cleanup.main)||
+                         (cleanup.iconHandle&&global.data.overlay.overlayHandle==cleanup.iconHandle))){
+                    hidePanel("controlBarClose");
+                }
             }
         }
         if(!running)break;
@@ -794,8 +811,13 @@ int main(int argc,char** argv){
             if(latest=="STOPPED"||latest=="ERROR")trialPending=false;
             if(latest!=trialStatus){trialStatus=latest;dirty=true;}
         }
+        while(running&&!wake.hidden&&cleanup.iconHandle&&overlay->PollNextOverlayEvent(cleanup.iconHandle,&event,sizeof(event))){
+            if(event.eventType==vr::VREvent_Quit){running=0;break;}
+            if(event.eventType==vr::VREvent_OverlayClosed){hidePanel("controlBarClose");break;}
+        }
         while(running&&!wake.hidden&&cleanup.main&&overlay->PollNextOverlayEvent(cleanup.main,&event,sizeof(event))){
             if(event.eventType==vr::VREvent_Quit){running=0;continue;}
+            if(event.eventType==vr::VREvent_OverlayClosed){hidePanel("controlBarClose");break;}
             if(!meterVisible)continue;
             if(event.eventType==vr::VREvent_MouseMove){
                 if(dragging!=Slider::None&&event.trackedDeviceIndex==sliderDevice)setSlider(event.data.mouse.x);
@@ -827,9 +849,8 @@ int main(int argc,char** argv){
                 if(armed)buttons.clear();
                 if(choice==panel::Choice::Exit){running=0;break;}
                 if(choice==panel::Choice::Hide){
-                    wake.hide();
-                    cleanup.release(*overlay);
-                    iconReady=false;show=false;buttons.clear();break;
+                    hidePanel("hide");
+                    break;
                 }
                 if(choice!=panel::Choice::Other){buttons.clear();break;}
                 if(action==702){pairPage=!pairPage;noticeUntil={};pairDraft={};dirty=true;buttons.clear();break;}

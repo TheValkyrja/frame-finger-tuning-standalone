@@ -64,7 +64,7 @@ The headset filters each mapped finger and thumb position before generating the 
 
 ## Calibrate in the headset
 
-On Quick setup or Fine tuning, select **Quit app** and choose **Background** within five seconds to hide the panel and its icon while tracking continues. To return, launch the app again. Confirming **Quit app** stops tracking.
+On Quick setup or Fine tuning, select **Quit app** and choose **Background** within five seconds — or use the dashboard control bar close button — to hide the panel and its icon while tracking continues. To return, launch the app again. Confirming **Quit app** stops tracking.
 
 | Step | What to do |
 | --- | --- |
