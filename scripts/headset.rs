@@ -7,7 +7,7 @@ use super::{
 };
 use russh::{
     client,
-    keys::{self, HashAlg, PublicKeyOrCertificate},
+    keys::{self, Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
     ChannelMsg,
 };
 use std::{
@@ -234,12 +234,12 @@ fn diagnostic(line: &[u8]) -> Option<String> {
 }
 
 #[derive(Default)]
-struct TraceReader {
+pub(super) struct TraceReader {
     line: Vec<u8>,
     accepted: usize,
 }
 impl TraceReader {
-    fn feed(&mut self, data: &[u8], tx: &Sender<Event>) {
+    pub(super) fn feed(&mut self, data: &[u8], tx: &Sender<Event>) {
         for &b in data {
             if self.accepted >= 256 {
                 break;
@@ -389,6 +389,109 @@ impl Connection {
             fingerprint: fp,
         })
     }
+    async fn login_devkit(
+        ip: Ipv4Addr,
+        pin: Option<String>,
+        key: Arc<PrivateKey>,
+        tx: &Sender<Event>,
+    ) -> Result<Self> {
+        let mut last_err = CONNECT;
+        for attempt in 0..5 {
+            let fingerprint = Arc::new(OnceLock::new());
+            let rejected = Arc::new(OnceLock::new());
+            let handler = Host {
+                ip,
+                pin: pin.clone(),
+                fingerprint: fingerprint.clone(),
+                rejected: rejected.clone(),
+            };
+            let socket = match tokio::time::timeout(
+                Duration::from_secs(8),
+                tokio::net::TcpStream::connect((ip, 22)),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                _ => {
+                    last_err = CONNECT;
+                    if attempt < 4 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+            let _ = socket.set_nodelay(true);
+            let mut config = client::Config {
+                inactivity_timeout: Some(Duration::from_secs(480)),
+                ..Default::default()
+            };
+            config
+                .preferred
+                .key
+                .to_mut()
+                .retain(|alg| !matches!(alg, Algorithm::Rsa { hash: None }));
+            config
+                .preferred
+                .kex
+                .to_mut()
+                .retain(|k| !k.as_ref().contains("sha1"));
+            config
+                .preferred
+                .mac
+                .to_mut()
+                .retain(|m| !m.as_ref().contains("sha1"));
+            let mut session = tokio::time::timeout(
+                Duration::from_secs(30),
+                client::connect_stream(Arc::new(config), socket, handler),
+            )
+            .await
+            .map_err(|_| TIMEOUT)?
+            .map_err(|_| {
+                if rejected.get().is_some() {
+                    TRUST
+                } else {
+                    CONNECT
+                }
+            })?;
+            let fp = fingerprint.get().ok_or(TRUST)?.clone();
+            let hash = match session
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|_| AUTH)?
+                .flatten()
+            {
+                Some(h @ (HashAlg::Sha256 | HashAlg::Sha512)) => h,
+                _ => return Err(AUTH),
+            };
+            let auth = tokio::time::timeout(
+                Duration::from_secs(14),
+                session.authenticate_publickey(USER, PrivateKeyWithHashAlg::new(key.clone(), Some(hash))),
+            )
+            .await
+            .map_err(|_| TIMEOUT)?
+            .map_err(|_| AUTH)?;
+            if !auth.success() {
+                return Err(AUTH);
+            }
+            return Ok(Self {
+                session,
+                tx: tx.clone(),
+                fingerprint: fp,
+            });
+        }
+        Err(last_err)
+    }
+    async fn revoke_devkit(&self, key: &devkit::OneTimeKey) -> bool {
+        let cmd = format!(
+            "python3 -B -c '{}'",
+            devkit::REVOKE_SCRIPT.replace('\'', "'\\''")
+        );
+        let payload = Zeroizing::new(serde_json::json!([key.blob, key.tag]).to_string());
+        self.request(cmd, payload.as_bytes())
+            .await
+            .is_ok_and(|out| out.as_slice() == b"removed\n")
+    }
     async fn request(&self, command: String, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         tokio::time::timeout(Duration::from_secs(450), async {
             let mut channel = self
@@ -440,6 +543,18 @@ impl Connection {
         .await
         .map_err(|_| TIMEOUT)?
     }
+}
+enum Transport {
+    Ssh(Connection),
+    Usb(adb::UsbConn),
+}
+impl Transport {
+    async fn request(&self, command: String, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        match self {
+            Self::Ssh(c) => c.request(command, input).await,
+            Self::Usb(u) => u.request(command, input),
+        }
+    }
     async fn manage(&self, op: &str, approved: bool) -> Result<serde_json::Value> {
         if !matches!(
             op,
@@ -488,6 +603,12 @@ impl Connection {
             return Err(REMOTE);
         }
         Ok(info)
+    }
+    fn pair_ip(&self, known: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+        known.or_else(|| match self {
+            Self::Usb(u) => u.lan_ip(),
+            Self::Ssh(_) => None,
+        })
     }
 }
 fn valid_version(v: &serde_json::Value) -> Option<&str> {
@@ -627,11 +748,18 @@ pub(super) fn remove_local(tx: &Sender<Event>, keep_pair: bool) -> Result<bool> 
     let dll = dir.join("framecurl_link/bin/win64/driver_framecurl_link.dll");
     Ok(rx.exists() || previous.exists() || dll.exists() || dll.with_extension("previous").exists())
 }
+pub enum Target {
+    Usb(String),
+    Devkit(Ipv4Addr),
+    Ssh {
+        ip: Ipv4Addr,
+        pw: Secret,
+        save: bool,
+        use_saved: bool,
+    },
+}
 pub struct Login {
-    pub ip: Ipv4Addr,
-    pub pw: Secret,
-    pub save: bool,
-    pub use_saved: bool,
+    pub target: Target,
 }
 pub fn run(action: &str, login: Login, tx: &Sender<Event>) -> Result<&'static str> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -640,17 +768,91 @@ pub fn run(action: &str, login: Login, tx: &Sender<Event>) -> Result<&'static st
         .map_err(|_| CONNECT)?;
     runtime.block_on(work(action, login, tx))
 }
-async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'static str> {
-    let ip = login.ip;
-    let name = credentials::target(USER, ip);
-    let saved = credentials::load(&name).map_err(|_| VAULT)?;
-    let pin = saved.as_ref().map(|v| v.fingerprint.clone());
-    let typed = !login.pw.is_empty();
-    if !typed && login.use_saved {
-        login.pw = saved.ok_or("请输入头显 SSH 密码。")?.password;
+async fn work(action: &str, login: Login, tx: &Sender<Event>) -> Result<&'static str> {
+    let mut devkit_key: Option<devkit::OneTimeKey> = None;
+    let mut ssh_cred_name: Option<String> = None;
+    let mut known_ip: Option<Ipv4Addr> = None;
+    #[allow(unused_variables)]
+    let mut typed_for_test = false;
+    let mut save_after: Option<(String, Secret)> = None;
+
+    let connection = match login.target {
+        Target::Usb(serial) => {
+            step(tx, "正在通过 USB 连接头显…");
+            Transport::Usb(adb::UsbConn::open(&serial, tx)?)
+        }
+        Target::Devkit(ip) => {
+            known_ip = Some(ip);
+            step(tx, "正在检查开发主机服务并准备临时授权…");
+            if !devkit::probe(ip) {
+                return Err("无法连接开发主机服务，请确认头显已开启开发者模式。");
+            }
+            let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+            let key = devkit::OneTimeKey::generate(&host_name)?;
+            let _ = tx.send(Event::Detail(format!("Devkit · {}", key.tag)));
+            step(tx, "请在头显允许开发主机临时授权（30 秒内）…");
+            devkit::register(ip, &key.line)?;
+            step(tx, "正在建立加密连接…");
+            let conn = Connection::login_devkit(ip, None, key.key.clone(), tx).await?;
+            devkit_key = Some(key);
+            Transport::Ssh(conn)
+        }
+        Target::Ssh {
+            ip,
+            mut pw,
+            save,
+            use_saved,
+        } => {
+            known_ip = Some(ip);
+            let name = credentials::target(USER, ip);
+            let saved = credentials::load(&name).map_err(|_| VAULT)?;
+            let pin = saved.as_ref().map(|v| v.fingerprint.clone());
+            let typed = !pw.is_empty();
+            typed_for_test = typed;
+            if !typed && use_saved {
+                pw = saved.ok_or("请输入头显 SSH 密码。")?.password;
+            }
+            step(tx, "正在连接头显并校验指纹…");
+            let conn = Connection::login(ip, pin, &pw, tx).await?;
+            ssh_cred_name = Some(name.clone());
+            if typed && save && action != "uninstall" {
+                save_after = Some((name, pw));
+            }
+            Transport::Ssh(conn)
+        }
+    };
+
+    let outcome = work_connected(
+        action,
+        &connection,
+        known_ip,
+        ssh_cred_name.as_deref(),
+        save_after,
+        typed_for_test,
+        tx,
+    )
+    .await;
+
+    if let (Transport::Ssh(conn), Some(key)) = (&connection, devkit_key.as_ref()) {
+        let cleaned = conn.revoke_devkit(key).await;
+        if !cleaned {
+            let _ = tx.send(Event::Detail("Devkit · authorized_keys cleanup unconfirmed".into()));
+            if outcome.is_ok() {
+                return Err("操作已完成，但临时开发主机授权未能自动清理，请在头显开发者设置中撤销。");
+            }
+        }
     }
-    step(tx, "正在连接头显并校验指纹…");
-    let connection = Connection::login(ip, pin, &login.pw, tx).await?;
+    outcome
+}
+async fn work_connected(
+    action: &str,
+    connection: &Transport,
+    known_ip: Option<Ipv4Addr>,
+    ssh_cred_name: Option<&str>,
+    save_after: Option<(String, Secret)>,
+    #[allow(unused_variables)] typed: bool,
+    tx: &Sender<Event>,
+) -> Result<&'static str> {
     let installing = matches!(action, "install" | "frame_install");
     step(tx, "正在检查头显安装和串流状态…");
     let before = connection
@@ -672,11 +874,10 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
     } else {
         PENDING
     };
-    if typed && login.save && action != "uninstall" {
-        credentials::save(&name, USER, &connection.fingerprint, &login.pw).map_err(|_| VAULT)?;
+    if let (Some((name, pw)), Transport::Ssh(conn)) = (save_after, connection) {
+        credentials::save(&name, USER, &conn.fingerprint, &pw).map_err(|_| VAULT)?;
         step(tx, "凭据已保存到当前 Windows 账户。")
     }
-    drop(login);
     if action == "query" {
         return Ok(if before["repair"] == true {
             "发现旧版或残留文件，请点击安装按钮以清理并重装。"
@@ -712,8 +913,11 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
         let _ = tx.send(Event::Detail(format!(
             "PC · SteamVR running={pc_live}  auto={registered}"
         )));
-        skip_pc =
-            installing && registered && before["paired"] == true && pc_current(ip).unwrap_or(false);
+        let pair_ip = connection.pair_ip(known_ip);
+        skip_pc = installing
+            && registered
+            && before["paired"] == true
+            && pair_ip.is_some_and(|ip| pc_current(ip).unwrap_or(false));
         if installing {
             let _ = tx.send(Event::Detail(format!(
                 "PC · driver + sync + pairing current={skip_pc}"
@@ -816,7 +1020,9 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
                     .map_err(|_| PAIR)?;
             }
             let pending = remove_local(tx, false)?;
-            credentials::forget(&name).map_err(|_| VAULT)?;
+            if let Some(name) = ssh_cred_name {
+                credentials::forget(name).map_err(|_| VAULT)?;
+            }
             Ok(if pending {
                 "已注销驱动，仍有文件占用。退出电脑 SteamVR 后再次卸载即可清理。"
             } else if !retained && pc_live {
@@ -839,7 +1045,10 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
                 .await
                 .map_err(|_| PAIR)?;
             step(tx, "正在注册后台自动同步…");
-            autostart::accept(ip, &reply).map_err(|e| {
+            let pair_ip = connection
+                .pair_ip(known_ip)
+                .ok_or("无法读取头显局域网 IP，请将头显连入同一局域网后重试。")?;
+            autostart::accept(pair_ip, &reply).map_err(|e| {
                 let _ = tx.send(Event::Detail(format!(
                     "PC · autosync [{:?}, OS={}]",
                     e.kind(),
@@ -980,10 +1189,12 @@ mod tests {
         let result = run(
             "query",
             Login {
-                ip,
-                pw: Zeroizing::new(pw.trim_end_matches(['\r', '\n']).into()),
-                save: false,
-                use_saved: false,
+                target: Target::Ssh {
+                    ip,
+                    pw: Zeroizing::new(pw.trim_end_matches(['\r', '\n']).into()),
+                    save: false,
+                    use_saved: false,
+                },
             },
             &tx,
         );

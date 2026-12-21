@@ -629,10 +629,12 @@ impl Reconnect {
         self.attempts += 1;
         thread::spawn(move || {
             let login = headset::Login {
-                ip,
-                pw: credentials::Secret::default(),
-                save: false,
-                use_saved: true,
+                target: headset::Target::Ssh {
+                    ip,
+                    pw: credentials::Secret::default(),
+                    save: false,
+                    use_saved: true,
+                },
             };
             let result = headset::run("query", login, &tx);
             let _ = tx.send(headset::Event::Done(result));
@@ -647,11 +649,19 @@ impl Reconnect {
         true
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthTab {
+    Auto,
+    Ssh,
+}
 struct Desk {
     reconnect: Option<Reconnect>,
     page: usize,
+    auth: AuthTab,
     address: String,
-    scan: Option<Receiver<discovery::Hits>>,
+    usb_selected: Option<String>,
+    usb_hits: Vec<String>,
+    scan: Option<Receiver<discovery::ScanResult>>,
     results: Option<discovery::Hits>,
     monitor: Monitor,
     counters: SubmissionCounters,
@@ -709,6 +719,7 @@ impl Desk {
         self.address = ip.to_string();
         self.identity_changed();
         if self.stored {
+            self.auth = AuthTab::Ssh;
             self.reconnect = Some(Reconnect::new(ip));
         } else {
             self.record("已填入上次配对地址。保存凭据后，下次打开会自动查询版本。");
@@ -773,17 +784,39 @@ impl Desk {
         self.scan = Some(rx);
         self.results = None;
         thread::spawn(move || {
-            let _ = tx.send(discovery::scan());
+            let _ = tx.send(discovery::scan_all());
         });
     }
     fn scan_tick(&mut self) {
         let Some(rx) = self.scan.as_ref() else { return };
-        let hits = match rx.try_recv() {
+        let res = match rx.try_recv() {
             Ok(h) => h,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(_) => Vec::new(),
+            Err(_) => discovery::ScanResult {
+                usb: Vec::new(),
+                net: Vec::new(),
+            },
         };
-        if self.address.trim().is_empty()
+        let hits = res.net;
+        self.usb_hits = res.usb;
+        if let Some(sel) = &self.usb_selected {
+            if !self.usb_hits.contains(sel) {
+                self.usb_selected = None;
+            }
+        }
+        if self.auth == AuthTab::Auto && self.busy.is_none() && self.page == 0 {
+            if let Some(first_usb) = self.usb_hits.first() {
+                if self.usb_selected.is_none() && self.address.trim().is_empty() {
+                    self.usb_selected = Some(first_usb.clone());
+                } else if self.usb_selected.is_none()
+                    && hits.iter().all(|(ip, _)| ip.to_string() != self.address.trim())
+                {
+                    self.usb_selected = Some(first_usb.clone());
+                }
+            }
+        }
+        if self.usb_selected.is_none()
+            && self.address.trim().is_empty()
             && self.busy.is_none()
             && self.page == 0
             && hits.len() == 1
@@ -792,13 +825,18 @@ impl Desk {
                 self.address = ip.to_string();
             }
         }
-        if self.address.is_empty() && self.busy.is_none() && self.page == 0 && self.monitor.paired {
+        if self.usb_selected.is_none()
+            && self.address.is_empty()
+            && self.busy.is_none()
+            && self.page == 0
+            && self.monitor.paired
+        {
             if let Some((ip, _)) = hits.iter().find(|(_, s)| *s == discovery::Source::Paired) {
                 self.address = ip.to_string();
             }
         }
-        self.record(if hits.is_empty() {
-            "未发现头显，可手动输入 IP。"
+        self.record(if hits.is_empty() && self.usb_hits.is_empty() {
+            "未发现头显，可插 USB 线或手动输入局域网 IP。"
         } else {
             "已找到候选地址，请核对头显。"
         });
@@ -858,41 +896,58 @@ impl Desk {
         }
         self.reconnect = None;
         self.identity_changed();
-        let Some(ip) = self.identity else {
-            self.record(headset::INVALID);
-            self.note(headset::INVALID, AMBER);
-            return;
+        let target = if self.auth == AuthTab::Auto {
+            if let Some(serial) = &self.usb_selected {
+                headset::Target::Usb(serial.clone())
+            } else if let Some(ip) = self.identity {
+                headset::Target::Devkit(ip)
+            } else {
+                self.record("未发现头显，可插 USB 线或手动输入局域网 IP。");
+                self.note("未发现头显，可插 USB 线或手动输入局域网 IP。", AMBER);
+                return;
+            }
+        } else {
+            let Some(ip) = self.identity else {
+                self.record(headset::INVALID);
+                self.note(headset::INVALID, AMBER);
+                return;
+            };
+            if action != "forget" && self.password.is_empty() && !(self.stored && self.save) {
+                self.record("请输入头显 SSH 密码。");
+                self.note("请输入头显 SSH 密码。", AMBER);
+                return;
+            }
+            if action == "forget" {
+                if self.confirm != Some(action) {
+                    self.confirm = Some(action);
+                    return;
+                }
+                self.confirm = None;
+                if credentials::forget(&credentials::target(headset::USER, ip)).is_ok() {
+                    self.save = false;
+                    self.stored = false;
+                    self.password = credentials::Secret::default();
+                    self.record("已忘记此地址的凭据。");
+                    self.note("已忘记此地址的凭据。", GREEN);
+                } else {
+                    self.record("无法访问 Windows 凭据管理器。");
+                    self.note("无法访问 Windows 凭据管理器。", RED);
+                }
+                return;
+            }
+            headset::Target::Ssh {
+                ip,
+                pw: std::mem::take(&mut self.password),
+                save: self.save,
+                use_saved: self.save && self.stored,
+            }
         };
-        if action != "forget" && self.password.is_empty() && !(self.stored && self.save) {
-            self.record("请输入头显 SSH 密码。");
-            self.note("请输入头显 SSH 密码。", AMBER);
-            return;
-        }
-        if matches!(action, "uninstall" | "frame_remove" | "forget") && self.confirm != Some(action)
-        {
+        if matches!(action, "uninstall" | "frame_remove") && self.confirm != Some(action) {
             self.confirm = Some(action);
             return;
         }
         self.confirm = None;
-        if action == "forget" {
-            if credentials::forget(&credentials::target(headset::USER, ip)).is_ok() {
-                self.save = false;
-                self.stored = false;
-                self.password = credentials::Secret::default();
-                self.record("已忘记此地址的凭据。");
-                self.note("已忘记此地址的凭据。", GREEN);
-            } else {
-                self.record("无法访问 Windows 凭据管理器。");
-                self.note("无法访问 Windows 凭据管理器。", RED);
-            }
-            return;
-        }
-        let login = headset::Login {
-            ip,
-            pw: std::mem::take(&mut self.password),
-            save: self.save,
-            use_saved: self.save && self.stored,
-        };
+        let login = headset::Login { target };
         let (tx, rx) = mpsc::channel();
         self.busy = Some(rx);
         let label = self.action_label(action);
@@ -1041,21 +1096,76 @@ impl Desk {
                     }
                 });
             });
+            let half = (ui.available_width() - GAP) / 2.;
+            ui.horizontal(|ui| {
+                if choice(
+                    ui,
+                    vec2(half, ROW_HEIGHT),
+                    tr("USB / 开发主机"),
+                    self.auth == AuthTab::Auto,
+                    false,
+                )
+                .clicked()
+                {
+                    self.auth = AuthTab::Auto;
+                    if self.usb_selected.is_none() {
+                        self.usb_selected = self.usb_hits.first().cloned();
+                    }
+                }
+                if choice(
+                    ui,
+                    vec2(half, ROW_HEIGHT),
+                    tr("SSH 密码"),
+                    self.auth == AuthTab::Ssh,
+                    false,
+                )
+                .clicked()
+                {
+                    self.auth = AuthTab::Ssh;
+                    self.usb_selected = None;
+                }
+            });
             label(
                 ui,
-                "首次使用请在头显开启开发者模式和 SSH，设置用户密码。",
+                if self.auth == AuthTab::Auto {
+                    "首次使用请在头显开启开发者模式。"
+                } else {
+                    "首次使用请在头显开启开发者模式和 SSH，设置用户密码。"
+                },
                 14.,
                 MUTED,
             );
             ui.horizontal(|ui| {
-                ui.add(
-                    e::TextEdit::singleline(&mut self.address)
-                        .desired_width(form_width(ui.available_width()))
-                        .hint_text(tr("头显 IP 地址"))
-                        .font(FontId::proportional(17.))
-                        .margin(e::Margin::symmetric(INPUT_MARGIN, 10))
-                        .char_limit(15),
-                );
+                if self.auth == AuthTab::Auto {
+                    if let Some(serial) = &self.usb_selected {
+                        let mut display = format!("{serial}  ·  USB");
+                        ui.add_enabled(
+                            false,
+                            e::TextEdit::singleline(&mut display)
+                                .desired_width(form_width(ui.available_width()))
+                                .font(FontId::proportional(17.))
+                                .margin(e::Margin::symmetric(INPUT_MARGIN, 10)),
+                        );
+                    } else {
+                        ui.add(
+                            e::TextEdit::singleline(&mut self.address)
+                                .desired_width(form_width(ui.available_width()))
+                                .hint_text(tr("头显 IP 地址"))
+                                .font(FontId::proportional(17.))
+                                .margin(e::Margin::symmetric(INPUT_MARGIN, 10))
+                                .char_limit(15),
+                        );
+                    }
+                } else {
+                    ui.add(
+                        e::TextEdit::singleline(&mut self.address)
+                            .desired_width(form_width(ui.available_width()))
+                            .hint_text(tr("头显 IP 地址"))
+                            .font(FontId::proportional(17.))
+                            .margin(e::Margin::symmetric(INPUT_MARGIN, 10))
+                            .char_limit(15),
+                    );
+                }
                 self.identity_changed();
                 if button(ui, "查询版本", ACTION_WIDTH, false) {
                     self.start("query");
@@ -1067,7 +1177,62 @@ impl Desk {
                     self.discover();
                 }
             });
-            if let Some(hits) = &self.results {
+            if self.auth == AuthTab::Auto {
+                let mut entries: Vec<(Option<String>, Option<Ipv4Addr>, String)> = Vec::new();
+                for s in &self.usb_hits {
+                    entries.push((Some(s.clone()), None, format!("{s}  ·  USB")));
+                }
+                if let Some(hits) = &self.results {
+                    for &(ip, source) in hits {
+                        entries.push((
+                            None,
+                            Some(ip),
+                            format!("{}  ·  {}", ip, tr(source.label())),
+                        ));
+                    }
+                }
+                if self.results.is_some() && entries.is_empty() {
+                    label(
+                        ui,
+                        "未发现头显，可插 USB 线或手动输入局域网 IP。",
+                        14.,
+                        AMBER,
+                    );
+                } else if !entries.is_empty() {
+                    let width = (ui.available_width() - GAP) / 2.;
+                    let mut pick_usb = None;
+                    let mut pick_ip = None;
+                    for row in entries.chunks(2) {
+                        ui.horizontal(|ui| {
+                            for (usb, ip, name) in row {
+                                let selected = match (usb, ip) {
+                                    (Some(s), _) => self.usb_selected.as_deref() == Some(s.as_str()),
+                                    (None, Some(addr)) => {
+                                        self.usb_selected.is_none() && self.identity == Some(*addr)
+                                    }
+                                    _ => false,
+                                };
+                                if choice(ui, vec2(width, ROW_HEIGHT), name, selected, false)
+                                    .clicked()
+                                {
+                                    if let Some(s) = usb {
+                                        pick_usb = Some(s.clone());
+                                    } else if let Some(addr) = ip {
+                                        pick_ip = Some(*addr);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    if let Some(s) = pick_usb {
+                        self.usb_selected = Some(s);
+                    } else if let Some(addr) = pick_ip {
+                        self.usb_selected = None;
+                        self.address = addr.to_string();
+                        self.identity_changed();
+                    }
+                }
+            } else if let Some(hits) = &self.results {
                 if hits.is_empty() {
                     label(ui, "未发现头显，可手动输入 IP。", 14., AMBER);
                 } else if hits.len() > 1 || self.identity.is_none() || !hits[0].1.current() {
@@ -1097,34 +1262,36 @@ impl Desk {
                     }
                 }
             }
-            ui.horizontal(|ui| {
-                let placeholder = if self.stored && self.save {
-                    "已保存 · 输入新密码可替换"
-                } else {
-                    "头显 SSH 密码"
-                };
-                let mut input = e::TextEdit::singleline(&mut *self.password)
-                    .password(true)
-                    .id_salt("headset-password")
-                    .char_limit(512)
-                    .desired_width(form_width(ui.available_width()))
-                    .font(FontId::proportional(17.))
-                    .margin(e::Margin::symmetric(INPUT_MARGIN, 10))
-                    .hint_text(tr(placeholder))
-                    .show(ui);
-                input.state.clear_undoer();
-                input.state.store(ui.ctx(), input.response.id);
-                let width = if self.stored {
-                    ACTION_WIDTH
-                } else {
-                    2. * ACTION_WIDTH + GAP
-                };
-                save_toggle(ui, &mut self.save, width)
-                    .on_hover_text(tr("登录成功后仅保存在此 Windows 账户。"));
-                if self.stored && button(ui, "忘记凭据", ACTION_WIDTH, false) {
-                    self.start("forget");
-                }
-            });
+            if self.auth == AuthTab::Ssh {
+                ui.horizontal(|ui| {
+                    let placeholder = if self.stored && self.save {
+                        "已保存 · 输入新密码可替换"
+                    } else {
+                        "头显 SSH 密码"
+                    };
+                    let mut input = e::TextEdit::singleline(&mut *self.password)
+                        .password(true)
+                        .id_salt("headset-password")
+                        .char_limit(512)
+                        .desired_width(form_width(ui.available_width()))
+                        .font(FontId::proportional(17.))
+                        .margin(e::Margin::symmetric(INPUT_MARGIN, 10))
+                        .hint_text(tr(placeholder))
+                        .show(ui);
+                    input.state.clear_undoer();
+                    input.state.store(ui.ctx(), input.response.id);
+                    let width = if self.stored {
+                        ACTION_WIDTH
+                    } else {
+                        2. * ACTION_WIDTH + GAP
+                    };
+                    save_toggle(ui, &mut self.save, width)
+                        .on_hover_text(tr("登录成功后仅保存在此 Windows 账户。"));
+                    if self.stored && button(ui, "忘记凭据", ACTION_WIDTH, false) {
+                        self.start("forget");
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 20.) / 3.;
                 let toggle = if self.disabled || (self.monitor.paired && !self.monitor.enabled) {
@@ -1556,7 +1723,10 @@ pub fn open(args: &[String]) -> io::Result<()> {
             style(&cc.egui_ctx);
             let mut desk = Desk {
                 page,
+                auth: if demo_saved { AuthTab::Ssh } else { AuthTab::Auto },
                 address: addr,
+                usb_selected: None,
+                usb_hits: Vec::new(),
                 reconnect: None,
                 password: credentials::Secret::default(),
                 identity: if demo_saved {

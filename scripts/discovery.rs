@@ -15,6 +15,7 @@ pub enum Source {
     Paired,
     Name,
     Broadcast,
+    Devkit,
 }
 impl Source {
     pub fn label(self) -> &'static str {
@@ -23,6 +24,7 @@ impl Source {
             Self::Paired => "上次配对地址",
             Self::Name => "局域网名称解析",
             Self::Broadcast => "刚收到 Steam 广播",
+            Self::Devkit => "开发主机",
         }
     }
     pub fn current(self) -> bool {
@@ -30,6 +32,20 @@ impl Source {
     }
 }
 pub type Hits = Vec<(Ipv4Addr, Source)>;
+pub struct ScanResult {
+    pub usb: Vec<String>,
+    pub net: Hits,
+}
+pub fn scan_all() -> ScanResult {
+    thread::scope(|scope| {
+        let usb = scope.spawn(super::adb::scan_usb);
+        let net = scan();
+        ScanResult {
+            usb: usb.join().unwrap_or_default(),
+            net,
+        }
+    })
+}
 fn frame_name(s: &str) -> bool {
     let n = s.to_ascii_lowercase();
     matches!(
@@ -134,13 +150,19 @@ pub fn scan() -> Hits {
     names.sort();
     names.dedup();
     let (tx, rx) = mpsc::channel();
+    let dk_tx = tx.clone();
+    thread::spawn(move || {
+        for ip in super::devkit::discover() {
+            let _ = dk_tx.send((ip, Source::Devkit));
+        }
+    });
     for name in names {
         let send = tx.clone();
         thread::spawn(move || {
             if let Ok(addrs) = (name.as_str(), 0).to_socket_addrs() {
                 for a in addrs.take(12) {
                     if let SocketAddr::V4(ip) = a {
-                        let _ = send.send(*ip.ip());
+                        let _ = send.send((*ip.ip(), Source::Name));
                     }
                 }
             }
@@ -151,8 +173,8 @@ pub fn scan() -> Hits {
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
         let done = match rx.recv_timeout(wait.min(Duration::from_millis(300))) {
-            Ok(ip) => {
-                merge(&mut hits, ip, Source::Name);
+            Ok((ip, src)) => {
+                merge(&mut hits, ip, src);
                 false
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => true,

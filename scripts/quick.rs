@@ -1,8 +1,10 @@
 //! GUI and command-line launcher. Windows launcher. The GUI and the legacy OpenSSH CLI share the same payload.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
+mod adb;
 mod autostart;
 mod credentials;
 mod desktop;
+mod devkit;
 mod discovery;
 mod headset;
 mod language;
