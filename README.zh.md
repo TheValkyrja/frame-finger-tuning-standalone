@@ -1,103 +1,118 @@
-# Frame 指尖调校
+# Frame 指尖调校 · Standalone 版
 
 [English](README.md) · **简体中文** · [日本語](README.jp.md)
 
-[下载 Windows x64 单文件版 v1.0.0](https://github.com/WhitefoxQAQ/frame-finger-tuning/releases/download/v1.0.0/FrameFingerTuning-1.0.0.exe) · [版本记录](https://github.com/WhitefoxQAQ/frame-finger-tuning/releases)
+[下载最新版本](https://github.com/TheValkyrja/frame-finger-tuning-standalone/releases) · [上游项目 WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning)
 
-通过 Steam Frame 原装手柄的电容信号控制十指连续弯曲。你可以在头显里校准，用于一体机游戏，也可以通过 Steam Link 将手骨同步到支持骨骼输入的 PCVR 游戏。
+通过 Steam Frame 原装手柄的电容信号控制十指连续弯曲与四指开合。你可以在头显内完成校准并用于一体机游戏，也可以通过 Steam Link 将手骨实时同步到支持骨骼输入的 PCVR 游戏。
 
-Forked from [wassan0330/frame-finger-correction](https://github.com/wassan0330/frame-finger-correction)。本版基于 [SgZincanya/frame-finger-tuning 的 52939fd](https://github.com/SgZincanya/frame-finger-tuning/tree/52939fdc35733182d1205a64240cadfd9cc5b42d) 继续开发。社区独立维护，与 Valve 无隶属关系。Windows 程序未签名。
+本项目 Fork 自 [WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning)（已同步上游 **v1.0.0** 追踪算法与校准面板），最早源自 [wassan0330/frame-finger-correction](https://github.com/wassan0330/frame-finger-correction) 与 [SgZincanya/frame-finger-tuning](https://github.com/SgZincanya/frame-finger-tuning)。社区独立维护，与 Valve 无隶属关系。Windows 程序未做商业代码签名。
 
-## 1.0.0 更新
+---
 
-**拇指末节** 默认跟随拇指托、摇杆和按键区校准后的弯曲量。轻贴 Steam 键会加深弯曲，移向左手 View 键或右手菜单键会逐渐伸直。接触越强，作用越明显。
+## 与原上游仓库的区别
 
-**食指弯曲** 使用扳机和肩键原始电容中的较大值，再应用食指校准。默认死区为 20%，轻触时可以先控制开合。自动归零取 20% 和实测死区中的较大值。精细调节可手动调低。混合模式的机械按压只影响弯曲。
+本仓库在完整保留上游 v1.0.0 十指电容算法与 VR 仪表板校准台的基础上，面向**头显端自治管理与离线验签交付**重构了管理架构与 PC 接收端：
 
-**手指开合** 使用肩键与扳机表面的原始电容占比。肩键占优张开，扳机占优收拢。两者相等或同时为零时回到自然位置。食指死区、满触和握拳程度不会改变开合。开合滑块控制幅度，初始为 50%，0% 关闭。只联动开启映射的手指。
+| 对比项 | 上游仓库（`WhitefoxQAQ/frame-finger-tuning`） | 本仓库（Standalone 分支） |
+| --- | --- | --- |
+| **头显端管理界面** | 无独立 2D 管理台，头显内仅保留 VR 校准面板 | 新增头显原生 **2D 管理台（`frame-app`）**，支持状态总览、在线检查更新、暂停/恢复 PC 同步、取消配对、启用/禁用/修复/回退/卸载 |
+| **包格式与升级事务** | 直接安装头显驱动包 | 采用 **Ed25519 离线签名分层包** 与事务引擎（`frame-task-runner`），支持代际原子切换、失败自动回滚、一键回退上一版及驱动未变时的免重启无感热更新 |
+| **头显内在线更新** | 需借助 PC 端推送更新 | 2D 管理台内置纯 Rust TLS 1.3 更新检查与验签升级流程 |
+| **串流中继与 PC 接收端** | Python 头显同步服务 + `FrameCurlAuto.exe` | 头显端改用纯 Rust `frame-tuning-relay.service`；PC 端采用精简驱动 `driver_framecurl_link.dll` + Windows Job Object 托管边车 `framecurl-link-daemon.exe` |
+| **十指算法与 VR 校准台** | v1.0.0（四指开合、肩键/扳机食指、拇指末节、平滑） | **与上游 v1.0.0 保持同步** |
 
-**手指平滑** 调节各指弯曲、拇指末节、空间移动和开合的响应速度。0% 直出，调高会抑制抖动并增加延迟。蓝条和校准用的原始读数不经过滤波。
+---
 
-**从 0.6.0 升级**　打开 **FrameFingerTuning-1.0.0.exe**，点击「一键升级」。本次电脑驱动和后台同步程序未变，也可以只更新头显。原有校准会保留。
+## 安装与配对方式
 
-打开 PC 程序时会填入上次配对的头显地址。如果已保存该地址的 SSH 凭据，程序会自动核对指纹并查询版本。头显离线时最多重试两次。更换 IP 后请重新选择地址。自动连接不会安装或重启驱动。
+### 方式一：PCVR 双端部署（推荐）
 
-## 0.6.0 更新
+1. 在 Windows x64 电脑安装并至少运行过一次 SteamVR（让 SteamVR 生成配置路径），部署前请先退出 SteamVR 与 Steam Link 串流。
+2. 下载同一版本的 `framecurl-pc-setup.exe` 与签名头显包 `FrameFingerTuning-ARM64.tar.gz`，**放在同一目录下**。
+3. 双击运行 `framecurl-pc-setup.exe`，程序会自动识别同目录的头显签名包，提供两种连接方式：
+   - **USB 连接（默认，推荐）**：用 USB 线将 Steam Frame 连到电脑，程序自动识别设备后点击 **「一键部署双端并配对」** 即可。
+   - **无线 Devkit 连接（仅限可信局域网）**：切到「无线 Devkit」，点击 **「发现」** 或填入头显局域网 IPv4，点击部署并在头显系统弹窗中允许开发主机授权（使用一次性临时密钥，会话结束自动清理）。
+4. **重启提示与热更新**：
+   - 首次安装或底层 OpenVR 驱动有变动时，安装器会弹出确认窗口询问是否立即重启头显 SteamVR（点「确认」立即重启生效；点「取消」仍会写入文件，待你下次自然重启 SteamVR 或头显后自动生效）。
+   - 仅更新管理台或中继（底层驱动未变化）时，自动执行**免重启无感热更新**，并保持原界面运行状态。
+5. 仅需更新或卸载电脑端驱动时，可直接点 **「仅安装 / 更新 PC」** 或展开底部 **「更多维护」**。
 
-请用 **一键升级** 同时更新头显、电脑驱动和同步程序。若电脑 SteamVR 正在运行，更新后请重启。原有校准会保留。
+### 方式二：纯一体机安装（无需电脑）
 
-打开 SteamVR 仪表板时，[头显驱动](src/curl/relay.rs) 会继续向已配对的同步程序提供实时手骨。电脑按采样时间插值，减少串流抖动。发送频率约每 250 毫秒刷新一次，0 Hz 表示当前没有有效手骨帧，横线表示暂无统计。
+将 `install-frame-standalone.sh` 与 `FrameFingerTuning-ARM64.tar.gz` 放入头显同一目录并执行：
 
-OpenVR 返回 InvalidHandle 时，安装程序会尝试从头显自带的 SteamVR 文件恢复参考姿态。
+```sh
+sh install-frame-standalone.sh ./FrameFingerTuning-ARM64.tar.gz
+```
 
-在「快速校准」或「精细调节」打开 **四指原生输入**，食指、中指、无名指和小指的弯曲量由 SteamVR 原生关节旋转估算。蓝条始终显示原始电容，绿条显示输出。校准、分指和手指平滑仍然生效。拇指保持三路电容输入，弯曲和空间移动都使用同一套防抖。关闭后恢复之前的四指模式。两种输入共用校准，对比时请先保持校准不变。
+安装完成后即可直接在头显内使用 2D 管理台和 VR 十指校准台。
 
-底部的 **手指平滑** 同时控制双手所有映射手指的平滑与防抖。0% 直出，建议从 40% 开始。快速松开后若仍有回弹，可向右调高。如果回握跟手性不足，向左调低。蓝条与校准样本保持原始输入。
+---
 
-安装时手柄可以休眠，仪表板也可以保持打开。
+## 头显端入口说明
 
-安装程序优先复用有效的手骨参考姿态。如果 OpenVR 暂时无法提供左右手的张开和握拳姿态，安装和配对会继续。保持头显调校应用运行即可后台重试。等待期间使用原生手骨，驱动读到完整姿态后自动按原有设置映射，无需重装。
+安装完成后，头显内共有两个互补入口：
 
-若一直显示等待，请在电脑点 **查询版本**，再复制 **执行日志**。最近一次重试会显示 OpenVR 接口、出错的手和姿态、错误码与耗时。
+### 1. 2D 管理台（`Frame 指尖调校`）
+- **入口**：在头显桌面或应用列表中打开 **「Frame 指尖调校」**。
+- **用途**：查看本地驱动与 PC 串流同步状态、在线检查并验签升级、暂停/恢复 PC 同步、取消已配对电脑、展开「更多维护」执行启用/禁用/修复/回退上一版/卸载，以及点击 **「打开 VR 十指校准」** 快速拉起校准面板。
+- **退出与后台运行**：点击右上角 **「退出」** 后会展开两个按钮：
+  - **「后台运行」**：仅关闭 2D 管理台界面，底层驱动、VR 校准心跳与后台中继继续运行；
+  - **「退出应用」**：停止手骨映射并关闭界面。
 
-## 手指平滑
-
-打开头显里的 **快速校准** 或 **精细调节**，在底部点击或拖动「手指平滑」。松开即保存，双手共用。
-
-- **0%** 直接使用校准、分指修正后的输入，关闭手指平滑。要看未经校准的传感器读数，请看蓝条。
-- **40%** 为默认值。手指静止时抑制抖动，快速动作时加快跟随。
-- **100%** 平滑最强，响应也最慢。觉得动作跟手性不足时向左调。
-
-平滑作用于开启映射的手指和拇指空间位置。校准采样、原生输入和 PC 同步的 100 Hz 插值保持不变。算法参考 [Roy Controller Finger Smoother](https://github.com/ShigemoriYuuya/roy-controller-finger-smoother/tree/6a57896f0f09611c76be835c1b159e6c5fd28917) 的 One Euro 思路，在头显端对每指目标量独立滤波，再计算手骨。
-
-## 第一次使用
-
-1. PCVR 用户先安装 Windows x64 版 SteamVR。全新环境请完成一次初始化，让 SteamVR 生成运行时与配置路径，随后可以关闭。
-2. 电脑和头显连接同一可信局域网。按 [Valve 官方教程](https://partner.steamgames.com/doc/steamhardware/steamframe/setup) 打开头显 SSH，设置 `steamos` 密码。
-3. 打开下载的 EXE，自动发现或手动填写头显内网 IPv4。多链路可能显示同一台头显的多个地址，选一个可用地址即可。第一次连接请核对主机指纹。
-4. 输入密码，点 **一键安装**。两端都检测到已安装时，按钮显示 **一键升级**。程序会检查已安装的插件和配对，按需更新头显、重启头显 SteamVR、安装电脑驱动并配对。重启会中断串流。只玩一体机可选首页下方的「仅管理头显」。
-5. 在头显打开 Steam Link。收起两端面板，电脑显示「双手同步中」即可进入游戏。电脑窗口可关闭，头显调校应用请保持运行。
-
-![电脑调校中心，图中为示例地址](docs/desktop-zh.png)
-
-**凭据和隐私**　自动发现使用本地名称解析、Steam 广播历史和上次配对地址。候选地址需要本人核对。「保存凭据」默认关闭，开启后通过 Windows 凭据管理器按地址保存并核对主机指纹。点「忘记凭据」删除。自动同步使用独立的配对信息，由 Windows DPAPI 保护。
-
-## 头显校准
+### 2. VR 十指校准台（SteamVR 仪表板插件）
+- **入口**：
+  - 在头显里按手柄菜单键呼出 **SteamVR 仪表板**，点击底栏的 **「Frame 指尖调校」** 图标；
+  - 或在 2D 管理台首页点击 **「打开 VR 十指校准」**。
+- **校准步骤**：
 
 | 步骤 | 操作 |
 | --- | --- |
-| 张手归零 | 松开扳机，抬起拇指，放松张手。准备 3 秒，保持 1.5 秒。在同一快速校准页重试时，只补测未通过的手指。 |
-| 握紧校准 | 拇指贴常用位置，食指贴扳机，中指贴握把。无名指稍靠上，小指稍靠下。准备 2 秒，自然握住 1.5 秒。 |
-| 分指校准 | 无名指和小指的初始死区为 25%。在精细调节中改为 10%，就按 10% 生效。可随时重新应用 25% 预设。如果两指仍然跟动，分别单弯两指进行实测修正。 |
-| 精细调节 | 蓝条是原始值，灰线是基础死区，黄线是当前生效死区，红线是满触，绿条是输出。点蓝条调整基础死区，点「满触」可单独重测一指。 |
+| 张手归零 | 松开扳机，抬起拇指，放松张手。准备 3 秒，保持 1.5 秒。重试时只补测未通过的手指。 |
+| 握紧校准 | 拇指贴常用位置，食指贴扳机，中指贴握把，无名指稍靠上，小指稍靠下。准备 2 秒，自然握住 1.5 秒。 |
+| 分指校准 | 无名指与小指默认死区 25%，可在精细调节中调整或执行单指分指实测修正。 |
+| 精细调节 | 蓝条为原始电容，灰线为基础死区，黄线为生效死区，红线为满触，绿条为输出；可逐指调整死区或单指重测满触。 |
 
-![头显精细调节，读数为演示](docs/headset-zh.png)
+---
 
-试着让食指、中指停留在半弯，再让拇指依次轻触拇指托、摇杆和按键区。拇指悬空会伸直，左右位置保留到下一次有效接触。三个 0 mm 对应虚拟基准 −16、−2、+25 mm。电容只能估计接触区，无法追踪空中的真实三维位置。
+## 手指追踪能力（同步上游 v1.0.0）
 
-## 技术实现
+- **四指开合**：食指移向肩键时四指逐渐张开，移向扳机时逐渐并拢。开合仅由两处电容相对强度控制，不受食指弯曲量、死区与满触影响。底部 **「手指开合」** 默认 `50%`，调至 `0%` 可关闭。
+- **食指弯曲**：肩键与扳机双区均可识别食指弯曲，默认预留 `20%` 死区便于轻触先控制开合再弯曲（可在「精细调节」中调整）。
+- **拇指三分区与末节**：轻贴拇指托 / 摇杆 / 按键区控制弯曲与侧移（悬空伸直并保持横向位置）；轻贴 Steam 键加深拇指末节弯曲，移向左手 View 键或右手菜单键逐渐伸直。
+- **手指平滑**：底部 **「手指平滑」** 同时作用于十指弯曲、四指开合与拇指末节（`0%` 直出，默认 `40%`，`100%` 最平滑），蓝条与校准采样保持原始输入。
+- **四指原生输入**：可在「快速校准」或「精细调节」中切换为由 SteamVR 原生关节旋转估算四指弯曲，拇指保持电容输入，校准与平滑继续生效。
 
-- **采样与归零**　头显端的 [C++ 校准模块](src/correction/frame-finger-bank.hpp) 验证手柄身份并管理每指校准范围。归零期间即使电容值不再变化，也可通过同手持续更新的骨骼帧确认静止读数。
-- **手骨生成**　[Rust 输入通道](src/curl/channels.rs) 将原始值减去零点，再除以有效行程并限制在 0–1。[分指算法](src/curl/separation.rs) 按方向扣除较弱通道中的串扰。[拇指算法](src/curl/thumb.rs) 融合三路信号，绕拇指根部局部 Y 轴进行侧展，再通过 [参考姿态插值](src/curl/poses.rs) 生成手骨。
-- **串流**　[头显同步服务](scripts/auto-host.py) 在匹配的 Steam Link 会话中向配对电脑提供 TLS 手骨流。[接收器](scripts/interpolate.rs) 用 18 ms 缓冲进行 100 Hz 目标插值，超过 75 ms 未收到新数据时停止沿用旧帧。输出频率与硬件采样率、游戏帧率不同。
-- **注册**　运行时通过 [OpenVR Applications](scripts/autostart.rs) 注册同步程序。关闭时通过 [配置模块](scripts/pc_config.rs) 更新清单列表及本应用自启项。驱动由 SteamVR 的 `vrpathreg` 注册。
+---
 
-## 兼容性与恢复
+## 兼容性、回退与隐私
 
-程序直接使用可用的 OpenVR 接口并检查手柄实时输入，不比对 SteamVR 或头显系统版本。复制执行日志时会附上最近一次运行的 SteamVR 版本号，供排查使用。内部接口变化可能影响追踪。仅通过按键判断手势的游戏或部分模型可能显示不同的手势。
+- 程序不硬性锁定 SteamVR 或头显系统版本号，直接检测可用 OpenVR 接口与手柄实时输入；如遇串流中触发更新，默认中止以避免打断正在游玩的游戏。
+- PC 端配对信息受本机 Windows DPAPI 保护；解除本机配对不会影响头显端已保存的个人校准（`preferences.txt`、`thumb-calibration.txt`、`thumb-space.txt`、`finger-separation.txt`、`smoothing.txt`、`spread.txt` 等）。
+- 头显端升级失败会自动回滚到升级前状态；需要人工回退时可在 2D 管理台「更多维护 → 回退上一版」一键切回上一代。
 
-- 没有数据时请唤醒手柄、收起面板、确认同步已启用。反馈问题可复制「执行日志」摘要，说明版本、模式和复现步骤。不要上传原始日志、密码或配对文件。
-- 「一键禁用」保留配对和校准，「一键启用」恢复使用。「一键卸载」移除双端驱动注册、本机配对及所选地址凭据，仅保留本项目的头显校准。头显 SteamVR 会重启，电脑 SteamVR 如在运行也需重启。卸载头显驱动会影响连接该设备的其他电脑。
+---
 
-## 构建和测试
+## 构建与离线签发
 
-在 Linux ARM64 环境准备 Rust、C++17、Python 3.11+、OpenSSL、Cairo、EGL、OpenGL、pkg-config、binutils 和 SteamVR SDK。根据需要设置 `STEAMVR_ROOT`、`OPENVR_HEADERS`，执行 `sh scripts/build-headset.sh`。将生成的 ARM64 压缩包复制到 Windows 源码根目录。
-
-Windows x64 需要 Rust MSVC、Visual Studio C++ 构建工具和 Windows SDK。运行以下命令，输出位于 `build/windows/`。
-
-```powershell
-cargo fetch --locked
-.\scripts\build-windows.ps1 -HeadsetPackage .\FrameFingerTuning-ARM64.tar.gz
-```
+### 本地与云端构建
+- **头显管理端三件套（ARM64 Linux）**：可通过 `.github/workflows/build-arm64-manager.yml` 在 `ubuntu-24.04-arm` 原生编译 `frame-app`、`frame-task-runner`、`frame-tuning-relay`。
+- **离线打包并签名头显包**：使用 [package-standalone-bundle.py](scripts/package-standalone-bundle.py) 将驱动层与管理端三件套合并打包并用本地 Ed25519 私钥签发：
+  ```sh
+  python3 scripts/package-standalone-bundle.py pack \
+    --driver ./driver \
+    --manager ./manager \
+    --release-ver 2.0.0 \
+    --release-seq 1 \
+    --key-id release-2026-primary \
+    --sign-key /path/to/release-primary.pem \
+    --output ./FrameFingerTuning-ARM64.tar.gz
+  ```
+- **Windows x64 PC 安装器（含 FCS2 驱动与边车）**：
+  ```powershell
+  .\scripts\build-windows.ps1
+  ```
+  产物输出至 `build/windows/FrameFingerTuning.exe`，可与离线签发的 `FrameFingerTuning-ARM64.tar.gz` 放在同目录直接分发。
 
 [MIT 许可](LICENSE) · [项目来源](NOTICE.md) · [OpenVR 许可](third_party/openvr-driver/LICENSE) · [第三方声明](scripts/THIRD-PARTY-NOTICES.txt)

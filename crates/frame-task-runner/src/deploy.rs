@@ -112,6 +112,7 @@ impl<S: SystemOps> Runner<S> {
         t: &TaskRecord,
         m: &BundleManifest,
         no_restart: bool,
+        keep_panel_live: bool,
     ) -> Result<()> {
         let b = self.backup(t);
         fs::create_dir_all(&b)?;
@@ -150,7 +151,9 @@ impl<S: SystemOps> Runner<S> {
                 ),
             )?;
         }
-        self.stop_panel()?;
+        if !keep_panel_live {
+            self.stop_panel()?;
+        }
         for p in self.paths().into_iter().chain([self.release(m)]) {
             safe(&p)?;
             if p.try_exists()? {
@@ -173,15 +176,7 @@ impl<S: SystemOps> Runner<S> {
         }
         Ok(())
     }
-    fn register(&self, helper: &Path, registered: bool) -> Result<()> {
-        let dash = self.root.join(DASH);
-        if registered {
-            self.ops.vrpathreg_add_driver(&self.root.join(DRIVER))?;
-        }
-        if dash.exists() {
-            self.ops.dashboard_register(helper, &dash)?;
-            self.ops.dashboard_enable(helper, &dash)?;
-        }
+    fn reload_units(&self) -> Result<()> {
         self.ops.systemctl_daemon_reload()?;
         for n in UNITS {
             if self.unit(n).exists() {
@@ -192,6 +187,17 @@ impl<S: SystemOps> Runner<S> {
             self.ops.systemctl_restart(UNITS[1])?;
         }
         Ok(())
+    }
+    fn register(&self, helper: &Path, registered: bool) -> Result<()> {
+        let dash = self.root.join(DASH);
+        if registered {
+            self.ops.vrpathreg_add_driver(&self.root.join(DRIVER))?;
+        }
+        if dash.exists() {
+            self.ops.dashboard_register(helper, &dash)?;
+            self.ops.dashboard_enable(helper, &dash)?;
+        }
+        self.reload_units()
     }
     pub(super) fn restore(&self, t: &TaskRecord) -> Result<()> {
         let b = self.backup(t);
@@ -282,7 +288,12 @@ impl<S: SystemOps> Runner<S> {
         sync(&self.manager)?;
         sync(&self.backup(t))
     }
-    pub(super) fn switch(&self, t: &TaskRecord, m: &BundleManifest) -> Result<()> {
+    pub(super) fn switch(
+        &self,
+        t: &TaskRecord,
+        m: &BundleManifest,
+        keep_panel_live: bool,
+    ) -> Result<()> {
         let src = self.gen(&t.source_bundle_id);
         let helper = src.join(HELPER);
         self.old_transition(&self.backup(t), false)?;
@@ -296,7 +307,9 @@ impl<S: SystemOps> Runner<S> {
             }
             return Ok(());
         }
-        self.unregister(&helper)?;
+        if !keep_panel_live {
+            self.unregister(&helper)?;
+        }
         if t.action == TaskAction::Uninstall {
             self.receipt()?;
             for n in UNITS {
@@ -329,31 +342,35 @@ impl<S: SystemOps> Runner<S> {
         if t.action == TaskAction::Rollback {
             self.downgrade_profile(&driver)?;
         }
-        let release = self.release(m);
-        // Only the legacy payload belongs in releases/<rid>. The signed outer
-        // package also contains installer scripts and artwork.
-        for name in DRIVER_FILES.into_iter().chain(["payload.json"]) {
-            copy(&driver.join(name), &release.join(name))?;
+        if !keep_panel_live {
+            let release = self.release(m);
+            // Only the legacy payload belongs in releases/<rid>. The signed outer
+            // package also contains installer scripts and artwork.
+            for name in DRIVER_FILES.into_iter().chain(["payload.json"]) {
+                copy(&driver.join(name), &release.join(name))?;
+            }
+            copy(&driver.join(SO), &self.root.join(LIB))?;
+            save(
+                &self.root.join(DESCRIPTOR),
+                &json!({"name":DRIVER,"alwaysActivate":true,"resourceOnly":false}),
+            )?;
+            let selected = self.selected();
+            save(
+                &self.root.join("selection.json"),
+                &json!({"current":m.driver_release_id,"previous":selected}),
+            )?;
         }
-        copy(&driver.join(SO), &self.root.join(LIB))?;
-        save(
-            &self.root.join(DESCRIPTOR),
-            &json!({"name":DRIVER,"alwaysActivate":true,"resourceOnly":false}),
-        )?;
-        let selected = self.selected();
-        save(
-            &self.root.join("selection.json"),
-            &json!({"current":m.driver_release_id,"previous":selected}),
-        )?;
         let current = self.manager.join("current");
         self.replace_current(t, &src.join("manager"), Some(&src.join(MANIFEST)))?;
         let launch = self.root.join(LAUNCH);
-        write(&launch,format!("#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\nexec python3 -B releases/{}/launch-frame-release.py\n",m.driver_release_id).as_bytes())?;
-        mode(&launch, 0o755)?;
-        save(
-            &self.root.join(DASH),
-            &json!({"source":"builtin","applications":[{"app_key":"frame.finger.correction.release","launch_type":"binary","binary_path_linux_arm":launch,"is_dashboard_overlay":true,"strings":{"en_us":{"name":"Frame Finger Tuning"},"zh_cn":{"name":"Frame 指尖调校"}}}]}),
-        )?;
+        if !keep_panel_live {
+            write(&launch,format!("#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\nexec python3 -B releases/{}/launch-frame-release.py\n",m.driver_release_id).as_bytes())?;
+            mode(&launch, 0o755)?;
+            save(
+                &self.root.join(DASH),
+                &json!({"source":"builtin","applications":[{"app_key":"frame.finger.correction.release","launch_type":"binary","binary_path_linux_arm":launch,"is_dashboard_overlay":true,"strings":{"en_us":{"name":"Frame Finger Tuning"},"zh_cn":{"name":"Frame 指尖调校"}}}]}),
+            )?;
+        }
         for n in UNITS {
             copy(&current.join("systemd").join(n), &self.unit(n))?;
         }
@@ -376,7 +393,11 @@ impl<S: SystemOps> Runner<S> {
             self.ops.validate_desktop_file(&path)?;
         }
         remove(&self.desktop(OLD_DESKTOP))?;
-        self.register(&helper, true)?;
+        if keep_panel_live {
+            self.reload_units()?;
+        } else {
+            self.register(&helper, true)?;
+        }
         save(
             &self.root.join(GEN),
             &GenerationState {

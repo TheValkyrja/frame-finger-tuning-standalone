@@ -1,5 +1,6 @@
 use super::*;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub type ManagerSession = (u32, Vec<(String, String)>);
 pub trait SystemOps {
     fn systemctl_is_active(&self, unit: &str) -> Result<bool>;
     fn systemctl_is_enabled(&self, _unit: &str) -> Result<bool> {
@@ -19,6 +20,15 @@ pub trait SystemOps {
     fn is_steam_link_streaming(&self) -> Result<bool>;
     fn running_panel_pids(&self) -> Result<Vec<u32>>;
     fn terminate_panel(&self, pid: u32) -> Result<()>;
+    fn launch_panel(&self, _launcher: &Path) -> Result<()> {
+        Ok(())
+    }
+    fn running_manager_sessions(&self) -> Result<Vec<ManagerSession>> {
+        Ok(Vec::new())
+    }
+    fn relaunch_manager(&self, _exe: &Path, _sessions: &[ManagerSession]) -> Result<()> {
+        Ok(())
+    }
     fn capture_reference_poses(&self, script: &Path, out: &Path) -> Result<()>;
     fn validate_desktop_file(&self, path: &Path) -> Result<()>;
     fn sleep(&self, d: Duration) {

@@ -35,6 +35,7 @@ const DANGER_BG: Color32 = Color32::from_rgb(75, 35, 41);
 enum UiEvent {
     Polled(Box<AppSnapshot>),
     ActionDone(Result<String, String>),
+    SelfUpdated(Result<String, String>),
     UpdateChecked(UpdateCheckResult),
 }
 
@@ -176,6 +177,7 @@ pub struct ManagerApp {
     bundle_input: String,
     allow_stream_interrupt: bool,
     confirm: Option<ConfirmAction>,
+    exit_armed_until: Option<Instant>,
 }
 
 impl ManagerApp {
@@ -192,6 +194,7 @@ impl ManagerApp {
             bundle_input: String::new(),
             allow_stream_interrupt: false,
             confirm: None,
+            exit_armed_until: None,
         }
     }
 
@@ -267,11 +270,11 @@ impl ManagerApp {
         self.action_rx = Some(rx);
         thread::spawn(move || {
             let res = backend.install_update(&upd.candidate_id, allow_interrupt);
-            let _ = tx.send(UiEvent::ActionDone(res));
+            let _ = tx.send(UiEvent::SelfUpdated(res));
         });
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         if let Some(rx) = self.poll_rx.as_ref() {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -298,6 +301,22 @@ impl ManagerApp {
                     self.action_rx = None;
                     self.confirm = None;
                     self.next_poll = Instant::now();
+                }
+                Ok(UiEvent::SelfUpdated(res)) => {
+                    self.action_rx = None;
+                    self.confirm = None;
+                    self.next_poll = Instant::now();
+                    match res {
+                        Ok(msg) => {
+                            self.pending_update = None;
+                            if self.backend.relaunch_self().is_ok() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            } else {
+                                self.set_notice(msg, GREEN);
+                            }
+                        }
+                        Err(err) => self.set_notice(err, RED),
+                    }
                 }
                 Ok(UiEvent::UpdateChecked(outcome)) => {
                     match outcome {
@@ -638,9 +657,15 @@ impl ManagerApp {
 
 impl eframe::App for ManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
+        self.drain_events(ctx);
         ctx.request_repaint_after(Duration::from_millis(250));
         let busy = self.action_rx.is_some();
+        if self
+            .exit_armed_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.exit_armed_until = None;
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|h| {
@@ -651,6 +676,23 @@ impl eframe::App for ManagerApp {
                         .color(GREEN),
                 );
                 h.with_layout(egui::Layout::right_to_left(egui::Align::Center), |r| {
+                    if self.exit_armed_until.is_some() {
+                        if action_btn(r, "退出应用", 96.0, false, true, !busy) {
+                            self.exit_armed_until = None;
+                            let _ = self.backend.stop_all_runtime();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if action_btn(r, "后台运行", 96.0, true, false, !busy) {
+                            self.exit_armed_until = None;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    } else if action_btn(r, "退出", 72.0, false, false, !busy) {
+                        self.exit_armed_until = Some(Instant::now() + Duration::from_secs(6));
+                        self.set_notice(
+                            "点「后台运行」仅关闭本界面并保持追踪；点「退出应用」将停止映射并退出。",
+                            AMBER,
+                        );
+                    }
                     if let Some(snap) = &self.snapshot {
                         let health = derive_local_health(&snap.runner, snap.curl.as_ref());
                         r.label(

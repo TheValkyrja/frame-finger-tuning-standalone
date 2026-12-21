@@ -58,6 +58,31 @@ impl Linux {
                     .any(|s| s == prefs.as_os_str().as_bytes())
             })
     }
+    fn manager_app(&self, pid: u32) -> bool {
+        if pid == std::process::id() {
+            return false;
+        }
+        // SAFETY: getppid/getuid have no preconditions.
+        let ppid = unsafe { libc::getppid() } as u32;
+        if pid == ppid {
+            return false;
+        }
+        let p = PathBuf::from(format!("/proc/{pid}"));
+        let uid = unsafe { libc::getuid() };
+        if !p.metadata().is_ok_and(|m| m.uid() == uid) {
+            return false;
+        }
+        let Ok(exe) = fs::read_link(p.join("exe")) else {
+            return false;
+        };
+        let manager_root = self.root.join("manager");
+        if !exe.starts_with(&manager_root) {
+            return false;
+        }
+        exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n == "frame-app" || n == "frame-app (deleted)"
+        })
+    }
 }
 fn run(c: &mut Command, seconds: u64) -> Result<i32> {
     let mut child = c
@@ -196,6 +221,95 @@ impl SystemOps for Linux {
             } == 0;
         unsafe { libc::close(fd) };
         require(sent, "panel")
+    }
+    fn launch_panel(&self, launcher: &Path) -> Result<()> {
+        if !launcher.is_file() {
+            return Ok(());
+        }
+        let _ = Command::new(launcher)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        Ok(())
+    }
+    fn running_manager_sessions(&self) -> Result<Vec<ops::ManagerSession>> {
+        const KEEP_ENV: [&str; 6] = [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XAUTHORITY",
+            "XDG_SESSION_TYPE",
+        ];
+        let mut sessions = Vec::new();
+        for entry in fs::read_dir("/proc")? {
+            let Ok(entry) = entry else { continue };
+            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if !self.manager_app(pid) {
+                continue;
+            }
+            let mut env_pairs = Vec::new();
+            if let Ok(raw) = fs::read(format!("/proc/{pid}/environ")) {
+                for item in raw.split(|b| *b == 0) {
+                    if let Ok(text) = std::str::from_utf8(item) {
+                        if let Some((k, v)) = text.split_once('=') {
+                            if KEEP_ENV.contains(&k) && !v.is_empty() && v.len() <= 512 {
+                                env_pairs.push((k.to_owned(), v.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+            sessions.push((pid, env_pairs));
+        }
+        Ok(sessions)
+    }
+    fn relaunch_manager(&self, exe: &Path, sessions: &[ops::ManagerSession]) -> Result<()> {
+        if sessions.is_empty() || !exe.is_file() {
+            return Ok(());
+        }
+        let Some((_, env_pairs)) = sessions.iter().find(|(_, env)| {
+            env.iter()
+                .any(|(k, _)| k == "WAYLAND_DISPLAY" || k == "DISPLAY")
+        }) else {
+            return Ok(());
+        };
+        let mut cmd = Command::new(exe);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (k, v) in env_pairs {
+            cmd.env(k, v);
+        }
+        if cmd.spawn().is_err() {
+            return Ok(());
+        }
+        for (pid, _) in sessions {
+            if !self.manager_app(*pid) {
+                continue;
+            }
+            // SAFETY: kernel validates PID; recheck manager identity after pidfd_open.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, *pid, 0u32) } as i32;
+            if fd >= 0 {
+                if self.manager_app(*pid) {
+                    // SAFETY: fd is live and closed once; NULL siginfo requests SIGTERM.
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            fd,
+                            libc::SIGTERM,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0u32,
+                        );
+                    }
+                }
+                unsafe { libc::close(fd) };
+            }
+        }
+        Ok(())
     }
     fn capture_reference_poses(&self, s: &Path, p: &Path) -> Result<()> {
         ok(Command::new("python3").arg("-B").arg(s).arg(p), 6)

@@ -1,105 +1,105 @@
-# Frame Finger Tuning
+# Frame Finger Tuning · Standalone
 
 **English** · [简体中文](README.zh.md) · [日本語](README.jp.md)
 
-[Download v1.0.0 for Windows x64](https://github.com/WhitefoxQAQ/frame-finger-tuning/releases/download/v1.0.0/FrameFingerTuning-1.0.0.exe) · [Releases](https://github.com/WhitefoxQAQ/frame-finger-tuning/releases)
+[Download Latest Release](https://github.com/TheValkyrja/frame-finger-tuning-standalone/releases) · [Upstream WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning)
 
-Frame Finger Tuning turns capacitive input from the standard Steam Frame controllers into continuous finger curl. Calibrate all ten fingers inside the headset, then use the same hand poses in supported PCVR games over Steam Link. You can also use the headset on its own.
+Continuous ten-finger curl and four-finger spread from the Steam Frame controller's capacitive sensors. Calibrate directly on the headset for standalone titles, or stream hand skeletons over Steam Link to PCVR games that support skeletal input.
 
-Forked from [wassan0330/frame-finger-correction](https://github.com/wassan0330/frame-finger-correction). This edition builds on [SgZincanya/frame-finger-tuning at 52939fd](https://github.com/SgZincanya/frame-finger-tuning/tree/52939fdc35733182d1205a64240cadfd9cc5b42d). Independent community software, unaffiliated with Valve. The Windows executable is unsigned.
+Forked from [WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning) (synced with upstream **v1.0.0** tracking and calibration panel), originally based on [wassan0330/frame-finger-correction](https://github.com/wassan0330/frame-finger-correction) and [SgZincanya/frame-finger-tuning](https://github.com/SgZincanya/frame-finger-tuning). Independent community fork, not affiliated with Valve. Windows executables are unsigned.
 
-## What changed in 1.0.0
+---
 
-**Thumb tip** follows the calibrated curl from the thumb rest, stick and button area. Touch Steam to bend the tip further, or View (left) or Menu (right) to straighten it. The effect increases with contact strength.
+## Differences from Upstream
 
-**Index curl** uses the higher of the trigger and bumper readings before calibration. The default 20% deadzone lets you spread your fingers with a light touch. Automatic calibration uses the higher of 20% and the measured threshold. Fine tuning lets you set a lower value.
+This fork keeps the upstream v1.0.0 finger tracking engine and VR dashboard calibration panel intact, while re-architecting headset lifecycle management, offline-signed delivery, and the PC receiver:
 
-**Finger spread** uses their raw proportions. The bumper opens the fingers and the trigger brings them together. Equal or absent contact gives a neutral pose. Index deadzone, full touch, curl and trigger travel do not affect spread. The spread slider defaults to 50% and 0% disables it.
+| Area | Upstream (`WhitefoxQAQ/frame-finger-tuning`) | This Fork (Standalone) |
+| --- | --- | --- |
+| **Headset Management UI** | No 2D manager; VR calibration overlay only | Adds a native **2D management console (`frame-app`)** for health status, online update checks, pausing/resuming PC sync, unpairing, enable/disable, repair, rollback, and uninstall |
+| **Bundle & Transactions** | Direct headset driver installation | **Ed25519 offline-signed layered bundles** with transactional `frame-task-runner` (atomic generation switch, automatic rollback on failure, one-click rollback, and no-restart hot upgrades when the driver layer is unchanged) |
+| **In-Headset Online Updates** | Managed from the PC tool | Built-in pure-Rust TLS 1.3 update checker & signature-verified upgrader inside `frame-app` |
+| **Relay & PC Receiver** | Python headset sync service + `FrameCurlAuto.exe` | Pure-Rust `frame-tuning-relay.service` on headset; minimal `driver_framecurl_link.dll` + Windows Job Object managed `framecurl-link-daemon.exe` on PC |
+| **Finger Tracking & VR Calibration** | v1.0.0 (finger spread, bumper/trigger index curl, thumb tip, smoothing) | **Synced with upstream v1.0.0** |
 
-**Smoothing** applies independently to curl, thumb tip, spatial movement and spread. At 0% it is bypassed. The blue meters and calibration samples stay unfiltered.
+---
 
-**Upgrading from 0.6.0**  Run **FrameFingerTuning-1.0.0.exe** and select **Upgrade**. The PC driver and relay are unchanged, so you can also update just the headset. Your calibration is preserved.
+## Installation & Pairing
 
-The PC app opens with the last paired address. If you saved the SSH login for that address, it verifies the fingerprint and checks the headset version automatically. It retries twice if the headset is offline. Select a new address manually if the IP changes. Reconnecting never installs or restarts a driver.
+### Option 1: PCVR Dual-End Setup (Recommended)
 
-## What changed in 0.6.0
+1. Install Windows x64 SteamVR and launch it once to initialize its config paths, then exit SteamVR and Steam Link before deploying.
+2. Download matching `framecurl-pc-setup.exe` and signed `FrameFingerTuning-ARM64.tar.gz` into the **same folder**.
+3. Run `framecurl-pc-setup.exe` (it auto-detects the companion signed archive in the same directory) and choose your connection:
+   - **USB (default, recommended)**: Plug in your Steam Frame over USB, wait for automatic detection, and click **One-Click Deploy & Pair**.
+   - **Wireless Devkit (trusted LAN only)**: Switch to **Wireless Devkit**, click **Discover** or enter the headset LAN IPv4, deploy, and approve the host prompt on the headset (uses an ephemeral session key cleaned up automatically when done).
+4. **Restart prompt & hot upgrades**:
+   - On first install or when the OpenVR driver layer changes, the installer asks whether to restart headset SteamVR immediately (confirm to apply now, or cancel to write files and activate naturally on the next SteamVR/headset restart).
+   - Manager/relay-only upgrades skip restarting SteamVR automatically and preserve open UI state.
+5. To update or uninstall only the PC driver, use **Install / Update PC Only** or expand **More Maintenance**.
 
-Use **Upgrade** to update both the headset and PC, including the relay. Restart PC SteamVR if it was running. Your calibration is retained.
+### Option 2: Standalone Headset-Only Install (No PC Required)
 
-The [headset driver](src/curl/relay.rs) now sends fresh hand poses to the paired relay even when SteamVR Dashboard has focus. The PC uses capture timing to reduce jitter. The send rate updates about four times per second. 0 Hz means no valid frames, and a dash means statistics are unavailable.
+Place `install-frame-standalone.sh` and `FrameFingerTuning-ARM64.tar.gz` in the same directory on the headset and run:
 
-If OpenVR returns InvalidHandle, the installer tries the headset’s local SteamVR pose file.
-
-Toggle **Native fingers** in Quick calibration or Fine tuning to estimate index, middle, ring and pinky curl from incoming SteamVR joint rotations. The thumb keeps its own settings. Blue always shows raw capacitance. Green shows output. The smoothing slider also stabilizes thumb curl and spatial movement. Calibration, separation and smoothing still apply. Switch off to restore the previous groups. Both sources share calibration, so leave it unchanged for comparisons.
-
-The **Smoothing** slider controls filtering and rebound suppression for every mapped finger on both hands. Start at 40%. Move right to reduce rebound on release, or left for faster regrips. At 0% both filters are bypassed. Raw meters and calibration samples remain unfiltered.
-
-Setup works with sleeping controllers and an open dashboard.
-
-The installer reuses valid hand poses. If OpenVR cannot supply all four poses, installation and pairing continue. Leave the headset app running. It retries in the background and switches from native hands to the configured mapping once the driver loads the poses. No reinstall is needed.
-
-If the wait persists, select **Check version** on the PC, then copy the **Activity log**. The latest retry shows the OpenVR interface, affected hand and pose, error code and elapsed time.
-
-## Finger smoothing
-
-Tap or drag **Smoothing** at the bottom of Quick calibration or Fine tuning. The setting applies to both hands and saves on release.
-
-- **0%** bypasses smoothing. Calibration and finger separation still apply. Blue bars show raw readings.
-- **40%** is the default. The filter reduces jitter at rest and responds faster during movement.
-- **100%** smooths the most and responds more slowly. Move left for less lag.
-
-The headset filters each mapped finger and thumb position before generating the skeleton. Calibration samples, native fingers and the PC relay’s 100 Hz interpolation are unchanged. The [Rust implementation](src/curl/smoothing.rs) uses the One Euro approach inspired by [Roy Controller Finger Smoother](https://github.com/ShigemoriYuuya/roy-controller-finger-smoother/tree/6a57896f0f09611c76be835c1b159e6c5fd28917).
-
-## Install once
-
-1. Install SteamVR on Windows x64 for PCVR. If it has never run, complete its initial setup once so the runtime and configuration paths exist. You can then close it.
-2. Connect the PC and Steam Frame to a trusted LAN. Follow [Valve's headset setup guide](https://partner.steamgames.com/doc/steamhardware/steamframe/setup) to enable SSH and set the password for `steamos`.
-3. Run the **single EXE** from Releases. Select a headset address or enter its private IPv4 address. Multiple addresses can belong to one headset. Check the address and verify the SSH fingerprint before accepting a new host.
-4. Enter the headset password and select **Install**. The button changes to **Upgrade** when both drivers are detected. The installer checks installed components and pairing, updates the headset if necessary, pairs this PC and registers background sync. Headset SteamVR may restart, interrupting a stream. Standalone players can use **Headset only** instead.
-5. Launch Steam Link on the headset. Close both dashboards and look for **Both hands synced** on the PC. You can close the PC window. Leave the headset app running and hide its dashboard.
-
-![PC setup and sync status with example addresses](docs/desktop-en.png)
-
-**Privacy.** Discovery uses local hostname resolution, Steam broadcast history and the last pairing. A suggested address is not proof of identity. Save login is optional and uses Windows Credential Manager for the selected address and host fingerprint. Use **Forget login** to delete it. Pairing uses a separate secret protected with Windows DPAPI. Do not share your installed data folder.
-
-## Calibrate in the headset
-
-| Step | What to do |
-| --- | --- |
-| Open hand | Release the triggers and lift both thumbs. Prepare for 3 seconds, then hold still for 1.5 seconds. Retry measures only missed fingers on the same page. |
-| Grip | Rest your thumbs on the usual controls, index fingers on triggers and middle fingers on grips. Keep ring fingers slightly higher and pinkies lower. Prepare for 2 seconds and hold a comfortable grip for 1.5 seconds. |
-| Ring and pinky | The initial deadzone is 25%. Changing it to 10% in Fine tuning gives exactly 10%. Reapply the 25% preset anytime. If the fingers still move together, measure each one separately. |
-| Fine tuning | Blue shows raw input. Gray marks the base deadzone, yellow the effective threshold and red full touch. Green shows output. Tap blue to edit the base, or use Max to recalibrate one finger. |
-
-![Headset fine tuning with simulated readings](docs/headset-en.png)
-
-Test a slow half-curl, then lift the thumb and move it between the rest, stick and buttons. Lifting opens the thumb while retaining the last side position until contact resumes. The three displayed zero offsets correspond to −16, −2 and +25 mm, respectively. These are virtual positions. The sensors cannot measure free-space motion.
-
-## How it works
-
-- **Headset input.** The C++ [finger bank](src/correction/frame-finger-bank.hpp) checks live controller identity and captures calibration ranges. During explicit zero calibration, fresh skeletal frames from the same hand can confirm stationary readings even if the scalar value has stopped changing.
-- **Pose generation.** [Rust channels](src/curl/channels.rs) normalize each reading once with `clamp((raw − low) / (high − low), 0, 1)`. [Separation](src/curl/separation.rs) reduces leakage into the weaker channel. [Thumb tracking](src/curl/thumb.rs) estimates lateral position from three weighted regions and rotates the thumb root about its local Y axis. [Pose blending](src/curl/poses.rs) uses open and closed OpenVR references.
-- **PCVR transport.** The [headset relay](scripts/auto-host.py) accepts a paired PC during a matching Steam Link session. TLS protects the stream. The [receiver](scripts/interpolate.rs) interpolates valid skeletons at a target of 100 Hz with an 18 ms buffer and stops using stale input after 75 ms. This rate is independent of sensor and game frame rates.
-- **Registration.** With SteamVR running, [the installer](scripts/autostart.rs) uses OpenVR Applications. While closed, [offline registration](scripts/pc_config.rs) updates the app manifest list and its auto-launch entry. The driver is registered through SteamVR's `vrpathreg`.
-
-## Compatibility and recovery
-
-The app uses the available OpenVR interfaces and checks the live controller input. It does not compare SteamVR or headset OS versions. The activity log includes the last reported SteamVR version when copied. Updates to internal interfaces may affect tracking. Games that use button gestures or custom avatar bindings may show different hand poses.
-
-- **No hand data?** Wake both controllers, hide the dashboards and check that sync is enabled. In **Activity log**, copy the session summary when reporting a problem. Include SteamVR versions, mode and steps to reproduce. Keep private logs and credentials out of issues.
-- **Disable / Enable** keeps pairing and calibration. **Uninstall** removes driver registrations, this PC's pairing and the selected saved login, retaining only this fork’s calibration. It restarts headset SteamVR. Restart PC SteamVR if it was running. Removing the headset driver affects every PC using it.
-
-## Build and test
-
-On Linux ARM64, use Rust, a C++17 compiler, Python 3.11+, OpenSSL, Cairo, EGL, OpenGL, pkg-config, binutils and the SteamVR SDK. Set `STEAMVR_ROOT` and `OPENVR_HEADERS` if needed. Run `sh scripts/build-headset.sh` and copy the resulting ARM64 archive to the Windows checkout.
-
-On Windows x64, install Rust MSVC, Visual Studio C++ Build Tools and the Windows SDK. From the repository root run
-
-```powershell
-cargo fetch --locked
-.\scripts\build-windows.ps1 -HeadsetPackage .\FrameFingerTuning-ARM64.tar.gz
+```sh
+sh install-frame-standalone.sh ./FrameFingerTuning-ARM64.tar.gz
 ```
 
-The build runs tests and checks the embedded archive. Find the EXE under `build/windows/`. The older bootstrap script targets an upstream release. Use the build scripts above for this fork.
+---
 
-[MIT license](LICENSE) · [Attribution](NOTICE.md) · [OpenVR license](third_party/openvr-driver/LICENSE) · [Third-party notices](scripts/THIRD-PARTY-NOTICES.txt)
+## Headset Entry Points
+
+After installation, the headset provides two complementary interfaces:
+
+### 1. 2D Management Console (`Frame 指尖调校` / `Frame Finger Tuning`)
+- **Where to open**: Launch from the SteamOS desktop or application menu on the headset.
+- **What it does**: Inspect local driver & PC sync status, check and install signed online updates, pause/resume PC sync, unpair a PC, open **More Maintenance** (enable/disable, repair, rollback, uninstall, offline bundle install), and launch the VR calibration overlay with one click.
+- **Exit vs. Background**: Clicking **Exit** in the top-right expands into two buttons:
+  - **Run in Background**: Closes only the 2D console window while keeping the driver, calibration heartbeat, and relay active.
+  - **Quit App**: Stops finger tracking and closes the UI.
+
+### 2. VR Ten-Finger Calibration Overlay (SteamVR Dashboard)
+- **Where to open**:
+  - Open the **SteamVR Dashboard** inside VR and select the **Frame Finger Tuning** icon on the bottom bar;
+  - Or click **Open VR Ten-Finger Calibration** inside the 2D management console.
+- **Calibration workflow**:
+
+| Step | Action |
+| --- | --- |
+| Open-hand zero | Release triggers, lift thumbs, relax open hands (3 s countdown, 1.5 s hold). Retries re-sample only failed fingers. |
+| Full-touch grip | Rest thumbs on your usual touch zone, index on trigger, middle on grip, ring slightly higher, pinky slightly lower (2 s countdown, 1.5 s hold). |
+| Finger separation | Ring and pinky default to 25% deadzone; tune in Fine Tuning or run individual separation calibration if they still move together. |
+| Fine tuning | Blue = raw capacitive value, gray = base deadzone, yellow = effective deadzone, red = full touch, green = output. |
+
+---
+
+## Finger Tracking Features (Synced with Upstream v1.0.0)
+
+- **Finger spread**: Move your index finger toward the bumper to spread four fingers apart, or toward the trigger to close them. Controlled purely by the relative capacitive ratio (independent of index curl/deadzone/full-touch). Defaults to `50%`; set to `0%` to disable.
+- **Index curl**: Detected on both bumper and trigger, with a default `20%` deadzone so light touch controls spread before bending.
+- **Thumb zones & tip**: Rest on thumb rest, stick, or button area for curl and lateral position (lifting straightens while retaining lateral position); rest on Steam button to curl the thumb tip further, or move toward View (left) / Menu (right) to straighten.
+- **Finger smoothing**: Applies One Euro smoothing to curl, finger spread, and thumb tip (`0%` raw, `40%` default, `100%` strongest). Blue bars always show raw readings.
+- **Native four-finger input**: Optional toggle to drive index/middle/ring/pinky from SteamVR native joint rotation while keeping capacitive thumb tracking, calibration, and smoothing.
+
+---
+
+## Compatibility, Recovery & Privacy
+
+- Does not hardcode SteamVR or SteamOS version checks; checks live OpenVR interfaces and controller input directly. Active Steam Link streaming is protected from accidental mid-game interruption.
+- PC pairing credentials are stored with Windows DPAPI. Unpairing on PC preserves headset calibration (`preferences.txt`, `thumb-calibration.txt`, `thumb-space.txt`, `finger-separation.txt`, `smoothing.txt`, `spread.txt`, etc.).
+- Failed headset upgrades roll back automatically; manual one-click rollback to the previous generation is available in the 2D console under **More Maintenance**.
+
+---
+
+## Building & Offline Signing
+
+- **ARM64 headset manager binaries**: Build natively on `ubuntu-24.04-arm` via `.github/workflows/build-arm64-manager.yml` (`frame-app`, `frame-task-runner`, `frame-tuning-relay`).
+- **Pack & offline-sign headset bundle**: Use [package-standalone-bundle.py](scripts/package-standalone-bundle.py) to assemble the driver layer + manager layer and sign `bundle-manifest.json` with an offline Ed25519 private key.
+- **Windows x64 PC setup (with FCS2 driver & sidecar)**:
+  ```powershell
+  .\scripts\build-windows.ps1
+  ```
+  Outputs `build/windows/FrameFingerTuning.exe`. Distribute alongside your signed `FrameFingerTuning-ARM64.tar.gz`.
+
+[MIT License](LICENSE) · [Notices](NOTICE.md) · [OpenVR License](third_party/openvr-driver/LICENSE) · [Third-Party Notices](scripts/THIRD-PARTY-NOTICES.txt)

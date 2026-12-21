@@ -1,8 +1,10 @@
-# Frame Finger Tuning
+# Frame Finger Tuning · Standalone
 
 [English](README.md) · [简体中文](README.zh.md) · **日本語**
 
-[Windows x64 版 v1.0.0 をダウンロード](https://github.com/WhitefoxQAQ/frame-finger-tuning/releases/download/v1.0.0/FrameFingerTuning-1.0.0.exe) · [リリース一覧](https://github.com/WhitefoxQAQ/frame-finger-tuning/releases)
+> **Note**: 本ドキュメントは上流 [WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning) v1.0.0 の日本語版をベースにしています。Standalone 固有の 2D 管理コンソール・オフライン署名バンドル・導入手順の最新情報は [简体中文](README.zh.md) または [English](README.md) をご参照ください。
+
+[Standalone リリース一覧](https://github.com/TheValkyrja/frame-finger-tuning-standalone/releases) · [上流リポジトリ](https://github.com/WhitefoxQAQ/frame-finger-tuning)
 
 Steam Frame 純正コントローラーの静電容量センサーを使い、両手の指を滑らかに曲げ伸ばしできるようにします。ヘッドセット内で 10 本の指を調整できます。単体で遊ぶ場合も、Steam Link 経由で手の骨格入力に対応した PCVR ゲームを遊ぶ場合も使用できます。
 

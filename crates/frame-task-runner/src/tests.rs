@@ -22,6 +22,12 @@ struct Mock {
     panel_expected: Cell<Option<bool>>,
     steamvr_restarts: Cell<u32>,
     relay_restarts: Cell<u32>,
+    panel_running: Cell<bool>,
+    panel_stops: Cell<u32>,
+    panel_launches: Cell<u32>,
+    dash_unregisters: Cell<u32>,
+    manager_open: Cell<bool>,
+    manager_relaunches: Cell<u32>,
 }
 impl SystemOps for Mock {
     fn checkpoint(&self, p: TaskPhase) {
@@ -83,6 +89,7 @@ impl SystemOps for Mock {
         Ok(())
     }
     fn dashboard_unregister(&self, _: &Path, _: &Path) -> Result<()> {
+        self.dash_unregisters.set(self.dash_unregisters.get() + 1);
         Ok(())
     }
     fn dashboard_enable(&self, _: &Path, _: &Path) -> Result<()> {
@@ -92,9 +99,34 @@ impl SystemOps for Mock {
         Ok(self.stream.get())
     }
     fn running_panel_pids(&self) -> Result<Vec<u32>> {
-        Ok(vec![])
+        Ok(if self.panel_running.get() {
+            vec![4242]
+        } else {
+            vec![]
+        })
     }
     fn terminate_panel(&self, _: u32) -> Result<()> {
+        self.panel_stops.set(self.panel_stops.get() + 1);
+        self.panel_running.set(false);
+        Ok(())
+    }
+    fn launch_panel(&self, launcher: &Path) -> Result<()> {
+        assert!(launcher.is_file());
+        self.panel_launches.set(self.panel_launches.get() + 1);
+        self.panel_running.set(true);
+        Ok(())
+    }
+    fn running_manager_sessions(&self) -> Result<Vec<ops::ManagerSession>> {
+        Ok(if self.manager_open.get() {
+            vec![(7777, vec![("WAYLAND_DISPLAY".into(), "wayland-0".into())])]
+        } else {
+            vec![]
+        })
+    }
+    fn relaunch_manager(&self, exe: &Path, sessions: &[ops::ManagerSession]) -> Result<()> {
+        assert!(exe.is_file() && !sessions.is_empty());
+        self.manager_relaunches
+            .set(self.manager_relaunches.get() + 1);
         Ok(())
     }
     fn capture_reference_poses(&self, _: &Path, _: &Path) -> Result<()> {
@@ -819,6 +851,9 @@ fn manager_only_upgrade_skips_steamvr_restart_while_restarting_relay() {
     ];
     entries.extend(files.into_iter().map(|(n, b)| (n, b, b'0')));
     let path = f.pack(entries);
+    f.r.ops.panel_running.set(true);
+    f.r.ops.manager_open.set(true);
+    let unreg_before = f.r.ops.dash_unregisters.get();
     f.r.execute(
         Install,
         Options {
@@ -829,9 +864,48 @@ fn manager_only_upgrade_skips_steamvr_restart_while_restarting_relay() {
     .unwrap();
     assert_eq!(f.r.ops.steamvr_restarts.get(), 1);
     assert_eq!(f.r.ops.relay_restarts.get(), 2);
+    // Hot manager-only upgrade leaves the live VR panel and dashboard untouched.
+    assert!(f.r.ops.panel_running.get());
+    assert_eq!(f.r.ops.panel_stops.get(), 0);
+    assert_eq!(f.r.ops.dash_unregisters.get(), unreg_before);
+    assert_eq!(f.r.ops.panel_launches.get(), 0);
+    assert_eq!(f.r.ops.manager_relaunches.get(), 1);
 
-    // 3. A driver-changing upgrade (v3) MUST restart SteamVR again.
-    f.install(3, false).unwrap();
+    // 3. Driver-changing upgrade with --no-restart restores panel only if it was running.
+    f.r.ops.manager_open.set(false);
+    f.r.ops.panel_running.set(true);
+    let v3 = f.pack(f.entries(3, 0));
+    f.r.execute(
+        Install,
+        Options {
+            bundle: Some(v3),
+            no_restart: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(f.r.ops.steamvr_restarts.get(), 1);
+    assert_eq!(f.r.ops.panel_stops.get(), 1);
+    assert_eq!(f.r.ops.panel_launches.get(), 1);
+    assert!(f.r.ops.panel_running.get());
+    assert_eq!(f.r.ops.manager_relaunches.get(), 1);
+
+    // 4. Driver-changing upgrade with --no-restart while panel was closed does NOT launch panel.
+    f.r.ops.panel_running.set(false);
+    let v4 = f.pack(f.entries(4, 0));
+    f.r.execute(
+        Install,
+        Options {
+            bundle: Some(v4),
+            no_restart: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(f.r.ops.panel_launches.get(), 1);
+    assert!(!f.r.ops.panel_running.get());
+
+    // 5. A regular driver-changing upgrade (v5) restarts SteamVR again.
+    f.install(5, false).unwrap();
     assert_eq!(f.r.ops.steamvr_restarts.get(), 2);
-    assert_eq!(f.r.ops.relay_restarts.get(), 3);
 }

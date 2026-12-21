@@ -373,10 +373,18 @@ impl<S: SystemOps> Runner<S> {
                 t.allow_stream_interrupt || !self.ops.is_steam_link_streaming()?,
                 "stream",
             )?;
-            let skip_restart = opt.no_restart || self.driver_unchanged(&t, &m)?;
-            self.snapshot(&t, &m, skip_restart)?;
+            let driver_same = self.driver_unchanged(&t, &m)?;
+            let skip_restart = opt.no_restart || driver_same;
+            let keep_panel_live = driver_same && skip_restart;
+            let panel_was_running = !self.ops.running_panel_pids()?.is_empty();
+            let manager_sessions = if t.action == TaskAction::Upgrade {
+                self.ops.running_manager_sessions()?
+            } else {
+                Vec::new()
+            };
+            self.snapshot(&t, &m, skip_restart, keep_panel_live)?;
             self.phase(&mut t, TaskPhase::BackedUp)?;
-            self.switch(&t, &m)?;
+            self.switch(&t, &m, keep_panel_live)?;
             self.phase(&mut t, TaskPhase::Switched)?;
             self.phase(&mut t, TaskPhase::RestartingSteamvr)?;
             if !skip_restart {
@@ -384,7 +392,21 @@ impl<S: SystemOps> Runner<S> {
             }
             self.phase(&mut t, TaskPhase::Verifying)?;
             self.verify_live(&t, &m, !skip_restart)?;
-            self.commit(&mut t)
+            self.commit(&mut t)?;
+            if skip_restart
+                && !keep_panel_live
+                && panel_was_running
+                && !self.disabled()
+                && self.ops.running_panel_pids()?.is_empty()
+            {
+                let _ = self.ops.launch_panel(&self.root.join("dashboard-launch"));
+            }
+            if t.action == TaskAction::Upgrade && !manager_sessions.is_empty() {
+                let _ = self
+                    .ops
+                    .relaunch_manager(&self.manager.join("current/frame-app"), &manager_sessions);
+            }
+            Ok(())
         })();
         if let Err(e) = result {
             if t.phase != TaskPhase::Committed {
