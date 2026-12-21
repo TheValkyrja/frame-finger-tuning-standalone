@@ -10,6 +10,7 @@ pub const CALIBRATION_FILES: &[&str] = &[
     "thumb-calibration.txt",
     "finger-separation.txt",
     "smoothing.txt",
+    "spread.txt",
 ];
 pub const VALIDATED_SETTINGS: &[&str] = &["reference.bin", "curl-mode.txt"];
 

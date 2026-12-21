@@ -79,7 +79,7 @@ fn good(n: &str, b: &[u8]) -> bool {
         "reference.bin" => valid_reference(b),
         "curl-mode.txt" => b.len() <= 16 && parse_mode(s).is_some(),
         "preferences.txt" => profile(s).is_some(),
-        "smoothing.txt" => {
+        "smoothing.txt" | "spread.txt" => {
             s.trim().bytes().all(|v| v.is_ascii_digit())
                 && s.trim().parse::<u8>().is_ok_and(|x| x <= 100)
                 && (s.trim().len() <= 2 || s.trim() == "100")
