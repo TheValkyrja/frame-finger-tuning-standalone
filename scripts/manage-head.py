@@ -270,10 +270,10 @@ def reference_details():
     elif valid_reference(STATE/'reference.bin'):trace('ref-cached')
     return pending
 
-def current_install(rid):
+def current_install(rid, *, allow_pending=False):
     # Failure here is a repair request, never a reason to reject an upgrade.
     try:
-        if not rid or DISABLED.exists() or (STATE/'pending-restart').exists():return False
+        if not rid or DISABLED.exists() or (not allow_pending and (STATE/'pending-restart').exists()):return False
         selected=json.loads((ROOT/'selection.json').read_text())['current']
         if selected!=rid:return False
         folder,version=check_release()
@@ -310,9 +310,60 @@ def peer_ready(meta):
                 and call('systemctl','--user','is-enabled','--quiet',unit.name).returncode==0)
     except (OSError,ValueError):return False
 
+def vr_instance():
+    # starttime is field 22. The command inside parentheses can contain spaces.
+    found=[]
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if proc.stat().st_uid!=os.getuid() or (proc/'comm').read_text().strip()!='vrserver':continue
+            ticks=int((proc/'stat').read_text().rsplit(')',1)[1].split()[19])
+            found.append(dict(pid=int(proc.name),start=ticks))
+        except (FileNotFoundError,ProcessLookupError):continue
+    require(len(found)<=1,'busy')
+    return found[0] if found else None
+
+def driver_mapped(instance):
+    target=LIB.stat()
+    with (Path('/proc')/str(instance['pid'])/'maps').open() as lines:
+        for line in lines:
+            fields=line.split(None,5)
+            if len(fields)<5 or 'x' not in fields[1]:continue
+            major,minor=(int(v,16) for v in fields[3].split(':'))
+            if int(fields[4])==target.st_ino and os.makedev(major,minor)==target.st_dev:return True
+    return False
+
+def pending_state():
+    marker=STATE/'pending-restart'
+    if not marker.exists():return False,False
+    try:
+        # A query must never acknowledge a different install in progress.
+        lock=ROOT.parent/'.frame-finger-one-click.lock'
+        require(not lock.is_symlink() and not marker.is_symlink() and marker.stat().st_size<=1024)
+        with lock.open('a') as f:
+            try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:return True,False
+            if not marker.exists():return False,False
+            raw=marker.read_bytes().strip()
+            if raw==b'1' or DISABLED.exists():return True,False
+            data=json.loads(raw)
+            rid=data['release']
+            old=data['instance']
+            require(old is None or (isinstance(old,dict) and
+                    all(type(old.get(k)) is int and old[k]>0 for k in ('pid','start'))))
+            if not current_install(rid,allow_pending=True):return True,True
+            current=vr_instance()
+            if not current or current==old:return True,False
+            if not (active() and driver_mapped(current) and loaded(ROOT/'releases'/rid)
+                    and current==vr_instance() and not DISABLED.exists()):return True,True
+            marker.unlink()
+            return False,False
+    except (OSError,Problem,ValueError,TypeError,KeyError,IndexError):
+        return True,True
+
 def inspect(action):
     present=has_install()
-    info=dict(stream=streaming(),present=present)
+    pending,repair=pending_state()
+    info=dict(stream=streaming(),present=present,pending_restart=pending,repair=repair,current=False)
     if action=='inspect':
         meta=json.loads(sys.stdin.buffer.read(2048))
         info.update(current=current_install(meta.get('release')),paired=peer_ready(meta))
@@ -326,7 +377,9 @@ def inspect(action):
     try:
         folder,version=check_release()
         if present and not folder:raise Problem('incomplete')
-        if folder and version==VERSION and not DISABLED.exists() and not current_install(folder.name):
+        if pending:return dict(info,version=version,disabled=DISABLED.exists(),running=loaded(folder))
+        info['current']=bool(folder and version==VERSION and current_install(folder.name))
+        if folder and version==VERSION and not DISABLED.exists() and not info['current']:
             return dict(info,version=version,repair=True)
     except (Problem,OSError,ValueError,KeyError,TypeError,AttributeError,RuntimeError):
         return dict(info,version='unknown',repair=True)
@@ -508,18 +561,24 @@ def clean_install(tmp,permit,remove=False,verify=False):
         rid=None
         if not remove:
             manifest=json.loads((tmp/'payload.json').read_text())
-            if current_install(hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest()):return False
+            target=hashlib.sha256(json.dumps(manifest,sort_keys=True).encode()).hexdigest()
+            if current_install(target):return False
+            if not verify and current_install(target,allow_pending=True):
+                try:
+                    if json.loads((STATE/'pending-restart').read_bytes())['release']==target:return False
+                except (ValueError,TypeError,KeyError,OSError):pass
             rid,reference=prepare(tmp,'reference.bin' in keep)
         require(permit or not streaming(),'stream')
         registered=registrations()
         had_dashboard=(ROOT/'dashboard.vrmanifest').exists()
+        if not remove and not verify:previous_instance=vr_instance()
         close_panel()
         trace('close')
         backup=Path(tempfile.mkdtemp(prefix='.frame-finger-migration-',dir=ROOT.parent))
         moved={}
         staging=False
         rebooting=False
-        unit=sync_service() if verify else None
+        unit=sync_service() if verify or not remove else None
         was_enabled=bool(unit and call('systemctl','--user','is-enabled','--quiet',unit).returncode==0)
         try:
             save(backup/'paths.json',json.dumps({str(i):str(p.relative_to(HOME)) for i,p in enumerate(paths)}).encode())
@@ -559,7 +618,7 @@ def clean_install(tmp,permit,remove=False,verify=False):
                 (STATE/'pending-restart').unlink(missing_ok=True)
                 trace('heartbeat')
             elif not remove:
-                save(STATE/'pending-restart',b'1')
+                save(STATE/'pending-restart',json.dumps(dict(release=rid,instance=previous_instance)).encode())
                 if unit:
                     require(call('systemctl','--user','enable',unit).returncode==0,'start')
             quarantine_settings(moved.get(STATE),uncertain)
@@ -632,7 +691,9 @@ def manage(action,permit,expected,restart=True):
         if action=='uninstall':
             kept=clean_install(tmp,permit,remove=True,verify=True)
         elif action=='install':
-            if not clean_install(tmp,permit,verify=restart):return dict(version=VERSION,unchanged=True,refs_pending=reference_details())
+            if not clean_install(tmp,permit,verify=restart):
+                return dict(version=VERSION,unchanged=True,restarted=False,
+                            deferred=(STATE/'pending-restart').exists(),refs_pending=reference_details())
             if not restart:return dict(version=check_release()[1],restarted=False,deferred=True,kept=kept,refs_pending=reference_details())
         else:
             pending=STATE/'pending-restart'

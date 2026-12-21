@@ -956,6 +956,7 @@ impl Desk {
                         && matches!(
                             t,
                             headset::RESTART
+                                | headset::DEFERRED_BOTH
                                 | headset::DEFERRED
                                 | headset::PENDING
                                 | headset::PENDING_RESTART
@@ -1434,9 +1435,9 @@ impl eframe::App for Desk {
                     label(
                         ui,
                         if streaming {
-                            "头显正在 Steam Link 串流，立即重启头显 SteamVR 会中断游戏。"
+                            "立即重启会中断串流，暂不重启则手骨映射暂停至下次重启。"
                         } else {
-                            "安装后将重启头显 SteamVR 以加载驱动更新，串流会中断。"
+                            "暂不重启时，手骨映射将暂停至下次重启头显 SteamVR。"
                         },
                         15.,
                         AMBER,

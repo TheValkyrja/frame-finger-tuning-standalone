@@ -40,6 +40,28 @@ pub enum RestartChoice {
     Defer,
     Cancel,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManageMode {
+    Normal,
+    Confirmed,
+    Deferred,
+}
+impl ManageMode {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Confirmed => "confirmed",
+            Self::Deferred => "deferred",
+        }
+    }
+}
+fn install_mode(choice: RestartChoice) -> Result<ManageMode> {
+    match choice {
+        RestartChoice::Restart => Ok(ManageMode::Confirmed),
+        RestartChoice::Defer => Ok(ManageMode::Deferred),
+        RestartChoice::Cancel => Err("已取消，设备设置未变更。"),
+    }
+}
 pub enum Event {
     Step(&'static str),
     Version(String, bool),
@@ -450,11 +472,11 @@ impl Connection {
         .await
         .map_err(|_| TIMEOUT)?
     }
-    async fn manage(&self, op: &str, mode: &str) -> Result<serde_json::Value> {
+    async fn manage(&self, op: &str, mode: ManageMode) -> Result<serde_json::Value> {
         if !matches!(
             op,
             "inspect" | "query" | "install" | "disable" | "enable" | "uninstall"
-        ) || !matches!(mode, "normal" | "confirmed" | "deferred")
+        ) || (mode == ManageMode::Deferred && op != "install")
         {
             return Err(REMOTE);
         }
@@ -462,7 +484,7 @@ impl Connection {
             "python3 -c '{}' {} {} {}",
             MANAGER.replace('\'', "'\\''"),
             op,
-            mode,
+            mode.wire(),
             env!("FRAME_SHA")
         );
         let meta;
@@ -665,7 +687,10 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
     let installing = matches!(action, "install" | "frame_install");
     step(tx, "正在检查头显安装和串流状态…");
     let before = connection
-        .manage(if installing { "inspect" } else { "query" }, "normal")
+        .manage(
+            if installing { "inspect" } else { "query" },
+            ManageMode::Normal,
+        )
         .await?;
     #[cfg(test)]
     if action == "query" && typed {
@@ -691,6 +716,8 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
     if action == "query" {
         return Ok(if before["repair"] == true {
             "发现旧版或残留文件，请点击安装按钮以清理并重装。"
+        } else if before["pending_restart"] == true && before["disabled"] != true {
+            DEFERRED
         } else if before["version"] == "none" {
             "头显未安装，可直接点击一键安装。"
         } else if before["disabled"] == true {
@@ -754,43 +781,27 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
         a => a,
     };
     let mut manage_mode = if matches!(action, "uninstall" | "frame_remove") {
-        "confirmed"
+        ManageMode::Confirmed
     } else {
-        "normal"
+        ManageMode::Normal
     };
     let mut deferred = false;
     if !skip_head && op == "install" {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        if tx
-            .send(Event::ConfirmRestart {
-                streaming: before["stream"] == true,
-                reply: reply_tx,
-            })
-            .is_ok()
-        {
-            match reply_rx.recv().unwrap_or(RestartChoice::Cancel) {
-                RestartChoice::Restart => manage_mode = "confirmed",
-                RestartChoice::Defer => {
-                    manage_mode = "deferred";
-                    deferred = true;
-                }
-                RestartChoice::Cancel => return Err("已取消，设备设置未变更。"),
-            }
-        } else if before["stream"] == true {
-            if !confirm(tr(
-                "当前正在串流。继续可能中断手骨同步或重启头显 SteamVR，是否继续？",
-            )) {
-                return Err("已取消，设备设置未变更。");
-            }
-            manage_mode = "confirmed";
-        }
+        tx.send(Event::ConfirmRestart {
+            streaming: before["stream"] == true,
+            reply: reply_tx,
+        })
+        .map_err(|_| "已取消，设备设置未变更。")?;
+        manage_mode = install_mode(reply_rx.recv().unwrap_or(RestartChoice::Cancel))?;
+        deferred = manage_mode == ManageMode::Deferred;
     } else if before["stream"] == true && !matches!(action, "uninstall" | "frame_remove") {
         if !confirm(tr(
             "当前正在串流。继续可能中断手骨同步或重启头显 SteamVR，是否继续？",
         )) {
             return Err("已取消，设备设置未变更。");
         }
-        manage_mode = "confirmed";
+        manage_mode = ManageMode::Confirmed;
     }
     let mut retained = false;
     if skip_head {
@@ -812,9 +823,9 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
         let result = connection.manage(op, manage_mode).await?;
         waiting = result["refs_pending"] == true;
         retained = result["kept"] == true;
-        deferred |= result["deferred"] == true;
+        deferred = result["deferred"] == true;
         report(tx, &result);
-        if result["unchanged"] == true {
+        if !deferred && result["unchanged"] == true {
             step(tx, "头显驱动已启用。")
         }
         if result["restarted"] == true {
@@ -901,21 +912,21 @@ async fn work(action: &str, mut login: Login, tx: &Sender<Event>) -> Result<&'st
                 let _ = fs::remove_file(root.join("pc-resume"));
             }
             let restart = pc_live || pc_config::running().unwrap_or(true);
-            Ok(if deferred {
-                DEFERRED
-            } else if waiting {
-                if restart {
-                    PENDING_RESTART
-                } else {
-                    PENDING
-                }
-            } else {
-                installed_message(restart)
-            })
+            Ok(completion(deferred, waiting, restart))
         }
         _ => Err(REMOTE),
     }
 }
+fn completion(deferred: bool, waiting: bool, restart: bool) -> &'static str {
+    match (deferred, waiting, restart) {
+        (true, _, true) => DEFERRED_BOTH,
+        (true, _, false) => DEFERRED,
+        (_, true, true) => PENDING_RESTART,
+        (_, true, false) => PENDING,
+        _ => installed_message(restart),
+    }
+}
+pub const DEFERRED_BOTH: &str = "已更新文件，请分别重启头显和电脑端 SteamVR。";
 pub const DEFERRED: &str = "已更新文件，下次重启头显 SteamVR 后生效。";
 pub const PENDING: &str = "已安装，暂用原生手骨。头显调校应用运行时会自动重试，无需重装。";
 pub const PENDING_RESTART: &str =
@@ -1045,4 +1056,23 @@ mod tests {
         }
         assert!(result.is_ok(), "{:?}", result.err());
     }
+}
+
+#[test]
+fn restart_choices_and_both_endpoints() {
+    assert_eq!(
+        install_mode(RestartChoice::Restart).unwrap().wire(),
+        "confirmed"
+    );
+    assert_eq!(
+        install_mode(RestartChoice::Defer).unwrap().wire(),
+        "deferred"
+    );
+    assert!(install_mode(RestartChoice::Cancel).is_err());
+    for waiting in [false, true] {
+        assert_eq!(completion(true, waiting, true), DEFERRED_BOTH);
+        assert_eq!(completion(true, waiting, false), DEFERRED);
+    }
+    assert_eq!(completion(false, false, true), RESTART);
+    assert_eq!(completion(false, true, true), PENDING_RESTART);
 }

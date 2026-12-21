@@ -30,7 +30,9 @@ class Lifecycle(unittest.TestCase):
         self.registry.write_text(json.dumps({'external_drivers':None}))
         self.fail_install=False
         self.events=[]
-        patches=dict(HOME=self.home,ROOT=root,STATE=state,DRIVER=driver,LIB=driver/'bin/linuxarm64/driver_frame_finger_correction.so',DISABLED=state/'pc-disabled.json',supported=lambda:None,active=lambda:self.active,streaming=lambda:self.stream,loaded=lambda f:self.open,panels=lambda:[],call=self.command)
+        self.instance=dict(pid=11,start=10)
+        self.mapped=False
+        patches=dict(vr_instance=lambda:self.instance,driver_mapped=lambda server:self.mapped,HOME=self.home,ROOT=root,STATE=state,DRIVER=driver,LIB=driver/'bin/linuxarm64/driver_frame_finger_correction.so',DISABLED=state/'pc-disabled.json',supported=lambda:None,active=lambda:self.active,streaming=lambda:self.stream,loaded=lambda f:self.open,panels=lambda:[],call=self.command)
         for k,v in patches.items():
             obj=patch.object(m,k,v);obj.start();self.addCleanup(obj.stop)
         for obj in [patch.object(m.sp,'run',side_effect=self.helper),patch.object(m.time,'sleep',return_value=None)]:obj.start();self.addCleanup(obj.stop)
@@ -89,6 +91,10 @@ class Lifecycle(unittest.TestCase):
             self.stage(Path(args[1]),['uninstall'])
             self.open=False
         elif Path(args[0]).name=='vrpathreg':return self.helper(args)
+        elif args[:3]==('systemctl','--user','is-enabled'):
+            return subprocess.CompletedProcess(args,1)
+        elif args[:3]==('systemctl','--user','enable'):
+            self.events.append('enable-'+args[-1])
         elif args[:3]==('systemctl','--user','restart'):
             self.restarts+=1;self.open=m.LIB.is_file()
             if not self.open:return subprocess.CompletedProcess(args,0)
@@ -458,4 +464,60 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(reply['deferred'])
         self.assertEqual(self.restarts,0)
         self.assertTrue((m.STATE/'pending-restart').is_file())
+    def defer(self):
+        with patch.object(sys,'stdin',types.SimpleNamespace(buffer=io.BytesIO(package))):
+            return m.manage('install',True,checksum,restart=False)
+    def test_deferred_lifecycle(self):
+        unit=self.home/'.config/systemd/user/framecurl-auto.service'
+        unit.parent.mkdir(parents=True)
+        unit.write_text('# FrameCurlAuto v1')
+        self.open=True
+        self.stream=True
+        with patch.object(m,'close_panel',wraps=m.close_panel) as close, patch.object(m,'sync_service',wraps=m.sync_service) as sync:
+            self.assertTrue(self.defer()['deferred'])
+            close.assert_called_once()
+            sync.assert_called_once()
+            self.assertFalse(self.open)
+            self.assertIn('enable-'+unit.name,self.events)
+            self.assertTrue(self.defer()['unchanged'])
+            self.assertEqual((self.restarts,self.installs),(0,1))
+            close.assert_called_once()
+        marker=m.STATE/'pending-restart'
+        self.assertEqual(json.loads(marker.read_bytes())['instance'],self.instance)
+        for action in ['query','query','inspect']:
+            result=self.run_action(action)
+            self.assertTrue(result['pending_restart'])
+            self.assertFalse(result['repair'] or result['current'])
+        self.instance=dict(pid=11,start=20)
+        self.mapped=self.open=True
+        for action in ['query','inspect']:
+            result=self.run_action(action)
+            self.assertTrue(result['current'])
+            self.assertFalse(result['pending_restart'] or result['repair'] or marker.exists())
+    def test_deferred_failure_and_disable(self):
+        self.instance=None
+        self.defer()
+        marker=m.STATE/'pending-restart'
+        self.assertIsNone(json.loads(marker.read_bytes())['instance'])
+        self.instance=dict(pid=22,start=30)
+        self.open=True
+        self.assertTrue(self.run_action('inspect')['repair'])
+        self.mapped=True
+        self.open=False
+        self.assertTrue(self.run_action('query')['repair'])
+        self.open=True
+        m.DISABLED.touch()
+        self.assertFalse(self.run_action('query')['current'])
+        self.assertTrue(marker.exists())
+        m.DISABLED.unlink()
+        self.assertTrue(self.run_action('inspect')['current'])
+        self.assertFalse(marker.exists())
+    def test_pending_legacy_and_mismatch(self):
+        self.defer()
+        marker=m.STATE/'pending-restart'
+        marker.write_bytes(b'1')
+        self.assertTrue(self.run_action('query')['pending_restart'])
+        marker.write_text(json.dumps(dict(release='f'*64,instance=None)))
+        self.assertTrue(self.run_action('query')['repair'])
+        self.assertTrue(marker.exists())
 if __name__=='__main__':unittest.main(verbosity=2)

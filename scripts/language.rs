@@ -323,12 +323,13 @@ pub fn tr(s: &str) -> &str {
 "参考姿态暂不可用，继续安装，启动后自动重试。"=>["Reference poses unavailable. Continuing setup and retrying after startup.","基準姿勢を取得できません。導入を続け、起動後に再試行します。"],
 "若提示等待参考姿态，请保持头显调校应用运行。点「查询版本」，再复制「执行日志」。"=>["Waiting for reference poses? Keep the headset app running. Click Check version, then copy the Activity log.","基準姿勢の取得待ちの場合はアプリを起動したまま「版を確認」を押し、「実行ログ」をコピーします。"],
 "拇指末节跟随三分区弯曲，Steam 键加深弯曲，View／菜单键让末节伸直。"=>["Thumb tip follows the three pads. Steam bends it further and View/Menu straightens it.","親指先は 3 区域に連動し、Steam で深く曲がり、View／メニューで伸びます。"],
-"安装后将重启头显 SteamVR 以加载驱动更新，串流会中断。"=>["Headset SteamVR will restart after setup to load the driver update. Streaming will stop.","導入後、ドライバー更新を読み込むためヘッドセットの SteamVR を再起動します。配信は中断されます。"],
-"头显正在 Steam Link 串流，立即重启头显 SteamVR 会中断游戏。"=>["Steam Link is streaming on the headset. Restarting headset SteamVR now will interrupt your game.","Steam Link 配信中です。今すぐヘッドセットの SteamVR を再起動するとゲームが中断されます。"],
+"暂不重启时，手骨映射将暂停至下次重启头显 SteamVR。"=>["Deferring pauses hand mapping until headset SteamVR restarts.","後で再起動する場合、再起動まで手の補正が停止します。"],
+"立即重启会中断串流，暂不重启则手骨映射暂停至下次重启。"=>["Restarting now interrupts streaming. Deferring pauses hand mapping until restart.","今すぐ再起動すると配信が中断し、後にすると再起動まで手の補正が止まります。"],
 "重启 SteamVR"=>["Restart SteamVR","SteamVR を再起動"],
 "暂不重启"=>["Restart later","あとで再起動"],
 "正在安装头显驱动（跳过重启头显 SteamVR）…"=>["Installing headset driver without restarting headset SteamVR…","ヘッドセットのドライバーを導入中（SteamVR は再起動しません）…"],
 "已更新文件，下次重启头显 SteamVR 后生效。"=>["Files updated. Changes will take effect the next time headset SteamVR restarts.","ファイルを更新しました。次回ヘッドセットの SteamVR 起動時に反映されます。"],
+"已更新文件，请分别重启头显和电脑端 SteamVR。"=>["Files updated. Restart SteamVR on both the headset and PC.","更新しました。ヘッドセットと PC の両方で SteamVR を再起動してください。"],
 _=>return s};
     both[lang - 1]
 }
