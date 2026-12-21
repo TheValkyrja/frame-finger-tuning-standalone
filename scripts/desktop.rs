@@ -669,6 +669,7 @@ struct Desk {
     pc_state: pc_manage::State,
     local_busy: bool,
     next: Instant,
+    cleanup_unconfirmed: bool,
     notice: Option<(String, C, Instant)>,
     busy: Option<Receiver<headset::Event>>,
     password: credentials::Secret,
@@ -746,6 +747,7 @@ impl Desk {
         }
         while let Some(rx) = &job.rx {
             match rx.try_recv() {
+                Ok(Event::CleanupUnconfirmed) => self.record(headset::UNCLEAN),
                 Ok(Event::Step(s)) => self.record(s),
                 Ok(Event::Detail(s)) => self.record(&s),
                 Ok(Event::Version(v, disabled)) => self.set_version(v, disabled),
@@ -977,6 +979,7 @@ impl Desk {
                 Err(_) => Event::Done(Err("操作已停止，请重试。")),
             };
             match event {
+                Event::CleanupUnconfirmed => self.cleanup_unconfirmed=true,
                 Event::Detail(s) => self.record(&s),
                 Event::Step(t) => {
                     self.record(t);
@@ -1001,7 +1004,10 @@ impl Desk {
                         Ok(t) | Err(t) => t,
                     };
                     self.record(t);
-                    if ok
+                    if std::mem::take(&mut self.cleanup_unconfirmed) {
+                        self.record(headset::UNCLEAN);
+                        self.notice=Some((headset::warning(t),RED,Instant::now()+Duration::from_secs(60)));
+                    } else if ok
                         && matches!(
                             t,
                             headset::RESTART
@@ -1758,6 +1764,7 @@ pub fn open(args: &[String]) -> io::Result<()> {
                 pc_state,
                 local_busy: false,
                 next: Instant::now(),
+                cleanup_unconfirmed: false,
                 notice: None,
                 busy: None,
                 confirm: None,

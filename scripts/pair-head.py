@@ -29,7 +29,7 @@ def pairing_command(step,args,**options):
         print('FFT1',step,code,int((time.monotonic()-start)*1000),reason,file=sys.stderr,flush=True)
 def service(*args,check=True):
     pairing_command('service-'+args[0],['systemctl','--user',*args],check=check,stdout=sp.DEVNULL)
-def install(ident,host,sender):
+def install(ident,host,sender,report=False):
     if not re.fullmatch('[0-9a-f]{32}',ident):raise ValueError('Invalid pair id')
     if not (home/'.local/share/frame-finger-release/selection.json').is_file():raise RuntimeError('Install Frame Finger Tuning first')
     if os.getuid()==0 or base.resolve()!=base or unit.is_symlink():raise RuntimeError('Invalid install account or path')
@@ -64,11 +64,23 @@ UMask=0077
 WantedBy=steamvr.service
 ''')
     keypath=base/'pairs'/ident
-    if not keypath.exists():save(keypath,os.urandom(32))
-    service('daemon-reload');service('enable',unit.name);service('restart',unit.name)
-    service('is-active','--quiet',unit.name)
-    cert=ssl.PEM_cert_to_DER_cert((base/'leaf.pem').read_text())
-    print(json.dumps(dict(port=port,cert=list(cert),key=list(keypath.read_bytes()),id=ident,hostname=socket.gethostname().split('.')[0]+'.local')),flush=True)
+    created=False
+    try:
+        try:
+            with keypath.open('xb') as stream:
+                created=True
+                stream.write(os.urandom(32))
+        except FileExistsError:
+            if keypath.is_symlink() or keypath.stat().st_size!=32:raise ValueError('Invalid pair file')
+        service('daemon-reload');service('enable',unit.name);service('restart',unit.name)
+        service('is-active','--quiet',unit.name)
+        cert=ssl.PEM_cert_to_DER_cert((base/'leaf.pem').read_text())
+        reply=dict(port=port,cert=list(cert),key=list(keypath.read_bytes()),id=ident,hostname=socket.gethostname().split('.')[0]+'.local')
+        if report:reply['created']=created
+        print(json.dumps(reply),flush=True)
+    except Exception:
+        if created and report:keypath.unlink(missing_ok=True)
+        raise
 def unpair(ident):
     if not re.fullmatch('[0-9a-f]{32}',ident):raise ValueError('Invalid pair id')
     (base/'pairs'/ident).unlink(missing_ok=True)

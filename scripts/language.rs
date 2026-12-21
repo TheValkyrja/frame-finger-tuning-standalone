@@ -352,6 +352,9 @@ pub fn tr(s: &str) -> &str {
 "USB 命令执行失败，请检查连接。"=>["USB command failed. Check the connection.","USB コマンドの実行に失敗しました。接続を確認してください。"],
 "头显操作失败，请检查 USB 和 SteamVR 状态。"=>["Headset operation failed. Check USB and SteamVR.","ヘッドセットの操作に失敗しました。USB と SteamVR を確認してください。"],
 "无法读取头显局域网 IP，请将头显连入同一局域网后重试。"=>["Unable to read headset LAN IP. Connect the headset to the same LAN and retry.","ヘッドセットのローカル IP を取得できません。同じ LAN に接続して再試行してください。"],
+"未检测到头显局域网地址，如仅需单机可使用「仅管理头显」。"=>["No headset LAN address. For standalone use, choose Headset only.","ヘッドセットの LAN アドレスがありません。単体利用はヘッドセットのみを選択してください。"],
+"头显临时授权清理未确认，请在开发者设置中手动撤销。"=>["Temporary key removal unconfirmed. Revoke it in developer settings.","一時キーの削除を確認できません。開発者設定で取り消してください。"],
+"本机配对保存失败，头显撤销未确认，请重试。"=>["Pairing save failed and revocation is unconfirmed. Retry.","保存に失敗し、解除も未確認です。再試行してください。"],
 _=>return s};
     both[lang - 1]
 }

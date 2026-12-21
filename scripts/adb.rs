@@ -118,6 +118,22 @@ pub struct UsbConn {
     tx: Sender<super::headset::Event>,
 }
 
+// Keep argv small even on Windows. Use one buffered reader for the script
+// and the binary body so any bytes read ahead stay available to the manager.
+pub fn manager(op: &str, mode: &str, script: &[u8], body: &[u8]) -> (String, Zeroizing<Vec<u8>>) {
+    let mut frame = Zeroizing::new(Vec::with_capacity(8 + script.len() + body.len()));
+    frame.extend_from_slice(&(script.len() as u64).to_be_bytes());
+    frame.extend_from_slice(script);
+    frame.extend_from_slice(body);
+    let bootstrap = r#"import sys;f=sys.stdin.buffer;n=int.from_bytes(f.read(8),"big");s=f.read(n);assert len(s)==n;exec(s)"#;
+    (
+        format!(
+            "python3 -B -c '{bootstrap}' {op} {mode} {}",
+            env!("FRAME_SHA")
+        ),
+        frame,
+    )
+}
 fn user_shell(cmd: &str) -> String {
     format!(
         "export XDG_RUNTIME_DIR=/run/user/$(id -u); export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus; {cmd}"
@@ -129,7 +145,8 @@ impl UsbConn {
         if !valid_serial(serial) {
             return Err("未找到已授权的 USB 头显。");
         }
-        let adb = find_adb().ok_or("未找到 adb.exe，请安装 Android Platform-Tools 或切换开发主机连接。")?;
+        let adb = find_adb()
+            .ok_or("未找到 adb.exe，请安装 Android Platform-Tools 或切换开发主机连接。")?;
         let out = Command::new(&adb)
             .creation_flags(CREATE_NO_WINDOW)
             .args(["devices", "-l"])
@@ -164,21 +181,32 @@ impl UsbConn {
         Ok(conn)
     }
 
-    pub fn request(&self, command: String, input: &[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    pub fn request(
+        &self,
+        command: String,
+        input: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
         let mut child = Command::new(&self.adb)
             .creation_flags(CREATE_NO_WINDOW)
-            .args(["-t", &self.transport_id, "shell", "-T", &user_shell(&command)])
+            .args([
+                "-t",
+                &self.transport_id,
+                "shell",
+                "-T",
+                &user_shell(&command),
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| "USB 命令执行失败，请检查连接。")?;
         let mut stdin = child.stdin.take();
-        let data = input.to_vec();
+        let data = Zeroizing::new(input.to_vec());
         let writer = thread::spawn(move || {
             if let Some(mut s) = stdin.take() {
-                let _ = s.write_all(&data);
+                return s.write_all(&data);
             }
+            Err(std::io::ErrorKind::BrokenPipe.into())
         });
         let mut stderr = child.stderr.take();
         let tx = self.tx.clone();
@@ -223,7 +251,11 @@ impl UsbConn {
                 }
             }
         };
-        let _ = writer.join();
+        writer
+            .join()
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("USB 命令执行失败，请检查连接。")?;
         let _ = err_reader.join();
         let out = out_reader
             .join()
@@ -268,5 +300,45 @@ SF2026UNAUTH           unauthorized usb:1-3 transport_id:21
         for bad in ["", "-s", "192.168.1.20:5555", "emulator-5554", "a;id"] {
             assert!(!valid_serial(bad));
         }
+    }
+}
+
+#[test]
+fn windows_manager_frame_roundtrip() {
+    // A real Windows child emulates adb's argv, executes only the fixed
+    // bootstrap, intercepts exec and echoes the two byte streams separately.
+    let script = include_bytes!("manage-head.py");
+    assert!(script.len() > 33700);
+    let child = r#"import sys,ctypes
+cmd=ctypes.windll.kernel32.GetCommandLineW
+cmd.restype=ctypes.c_wchar_p
+assert len(cmd().encode("utf-16-le"))//2<2048
+def capture(s):
+    sys.stdout.buffer.write(len(s).to_bytes(8,"big")+s+sys.stdin.buffer.read())
+exec(sys.argv[-1].split(" -c '")[1].split("'")[0],{"exec":capture})"#;
+    for op in ["query", "inspect", "install", "uninstall"] {
+        let payload: &[u8] = match op {
+            "query" => b"",
+            "inspect" => br#"{"release":"test"}"#,
+            _ => super::PAYLOAD,
+        };
+        let (command, frame) = manager(op, "normal", script, payload);
+        let shell = user_shell(&command);
+        assert!(shell.encode_utf16().count() + 64 < 1024);
+        let mut proc =
+            Command::new(env::var_os("FRAME_TEST_PYTHON").unwrap_or_else(|| "python".into()))
+                .args([
+                    "-I", "-B", "-S", "-c", child, "-t", "1", "shell", "-T", &shell,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+        proc.stdin.take().unwrap().write_all(&frame).unwrap();
+        let result = proc.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(&result.stdout[..8], &(script.len() as u64).to_be_bytes());
+        assert!(result.stdout[8..].starts_with(script));
+        assert!(&result.stdout[8 + script.len()..] == payload);
     }
 }

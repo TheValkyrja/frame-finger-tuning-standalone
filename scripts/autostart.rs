@@ -159,6 +159,9 @@ fn pair_id() -> io::Result<String> {
             return Ok(id.into());
         }
     }
+    random_id()
+}
+fn random_id() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     #[link(name = "bcrypt")]
     extern "system" {
@@ -171,20 +174,33 @@ fn pair_id() -> io::Result<String> {
 }
 pub fn setup_script(unpair: bool) -> io::Result<String> {
     let id = pair_id()?;
+    script_for(&id, unpair, false)
+}
+pub(super) fn script_for(id: &str, unpair: bool, report: bool) -> io::Result<String> {
+    if !pairing::valid_id(id) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let src = include_str!("pair-head.py");
     if unpair {
         return Ok(format!("{src}\nunpair('{id}')\n"));
     }
     let a = serde_json::to_string(include_str!("auto-host.py"))?;
     let b = serde_json::to_string(RELAY)?;
-    Ok(format!("{src}\ninstall('{id}',{a},{b})\n"))
+    let extra = if report { ",report=True" } else { "" };
+    Ok(format!("{src}\ninstall('{id}',{a},{b}{extra})\n"))
 }
 pub fn accept(ip: Ipv4Addr, data: &[u8]) -> io::Result<()> {
     let mut v: serde_json::Value = serde_json::from_slice(data)
         .map_err(|_| io::Error::other("未收到有效配对响应，请检查头显服务。"))?;
+    store_peer(ip, &mut v)?;
+    manifest("enable")
+}
+pub(super) fn store_peer(ip: Ipv4Addr, v: &mut serde_json::Value) -> io::Result<()> {
     v["host"] = ip.to_string().into();
-    if pc_dir()?.join("auto.enabled").exists() {
-        let _ = fs::remove_file(pc_dir()?.join("auto.enabled"));
+    let enabled = pc_dir()?.join("auto.enabled");
+    let resume = enabled.try_exists()?;
+    if resume {
+        fs::remove_file(&enabled)?;
         // Wait for the previous receiver to release its own single-instance lock.
         // A fixed delay could restart into the old process on slow networks.
         let lock = fs::OpenOptions::new()
@@ -205,8 +221,11 @@ pub fn accept(ip: Ipv4Addr, data: &[u8]) -> io::Result<()> {
             }
         }
     }
-    pairing::save(&v)?;
-    manifest("enable")
+    let result = pairing::save(v);
+    if resume && result.is_err() {
+        fs::write(enabled, "1\n")?;
+    }
+    result
 }
 pub fn pair(ssh: PathBuf, ip: Ipv4Addr, user: &str, unpair: bool) -> io::Result<()> {
     if unpair && !pc_dir()?.join("peer.bin").exists() {
@@ -240,4 +259,71 @@ pub fn pair(ssh: PathBuf, ip: Ipv4Addr, user: &str, unpair: bool) -> io::Result<
     }
     pc_setup(false)?;
     accept(ip, &out.stdout)
+}
+
+// Only the operation ID is durable until DPAPI commits. Never persist the reply.
+pub(super) struct PairAttempt {
+    pub id: String,
+    path: PathBuf,
+    _lock: fs::File,
+}
+impl PairAttempt {
+    pub fn open(root: &std::path::Path, ip: Ipv4Addr) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        fs::create_dir_all(root)?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("install-pair.lock"))?;
+        lock.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        let path = root.join(format!("pending-{:x}.id", Sha256::digest(ip.octets())));
+        let id = if root.join("peer.bin").try_exists()? {
+            let v = pairing::load()?;
+            v["id"]
+                .as_str()
+                .filter(|s| pairing::valid_id(s))
+                .ok_or(io::ErrorKind::InvalidData)?
+                .to_owned()
+        } else if path.try_exists()? {
+            let id = fs::read_to_string(&path)?;
+            if !pairing::valid_id(&id) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            id
+        } else {
+            let id = random_id()?;
+            let mut file = fs::File::create_new(&path)?;
+            file.write_all(id.as_bytes())?;
+            file.sync_all()?;
+            id
+        };
+        Ok(Self {
+            id,
+            path,
+            _lock: lock,
+        })
+    }
+    pub fn committed(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+#[test]
+fn retry_recovers_same_pair_id_until_commit() {
+    let root = std::env::temp_dir().join(format!("attempt-{}", std::process::id()));
+    let open = || PairAttempt::open(&root, Ipv4Addr::LOCALHOST);
+    let a = open().unwrap();
+    let id = a.id.clone();
+    assert!(open().is_err());
+    drop(a);
+    let b = open().unwrap();
+    assert_eq!(b.id, id);
+    b.committed();
+    drop(b);
+    let c = open().unwrap();
+    assert_ne!(c.id, id);
+    c.committed();
+    drop(c);
+    fs::remove_file(root.join("install-pair.lock")).unwrap();
+    fs::remove_dir(root).unwrap();
 }

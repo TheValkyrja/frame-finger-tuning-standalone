@@ -60,6 +60,7 @@ with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+if any(blob in line.split() for line in kept):sys.exit(5)
 print("removed")
 "#;
 
@@ -88,8 +89,8 @@ impl OneTimeKey {
         );
         // SteamOS steamos-devkit-service.py strictly requires an "ssh-rsa " key
         // with a 3rd whitespace-free token and no trailing newline.
-        let rsa = RsaKeypair::random(&mut rand::rng(), 3072)
-            .map_err(|_| "无法生成临时开发主机密钥。")?;
+        let rsa =
+            RsaKeypair::random(&mut rand::rng(), 3072).map_err(|_| "无法生成临时开发主机密钥。")?;
         let key = PrivateKey::new(KeypairData::from(rsa), tag.clone())
             .map_err(|_| "无法生成临时开发主机密钥。")?;
         let public = key
@@ -241,32 +242,49 @@ fn classify_register(code: u16, body: &[u8]) -> Result<(), &'static str> {
     }
 }
 
-pub fn register(ip: Ipv4Addr, key_line: &str) -> Result<(), &'static str> {
+#[derive(Debug, PartialEq)]
+pub enum Approval {
+    Approved,
+    Declined(&'static str),
+    Uncertain(&'static str),
+}
+fn approval(response: io::Result<(u16, Vec<u8>)>) -> Approval {
+    match response {
+        Ok((status, body)) => match classify_register(status, &body) {
+            Ok(()) => Approval::Approved,
+            Err(e)
+                if status == 403
+                    && serde_json::from_slice::<Value>(&body).is_ok_and(|v| {
+                        v["error"].as_str().is_some_and(|s| {
+                            let reason = s.trim().to_ascii_lowercase();
+                            !reason.is_empty()
+                                && !reason.contains("timeout")
+                                && !reason.contains("failed to write")
+                        })
+                    }) =>
+            {
+                Approval::Declined(e)
+            }
+            Err(e) => Approval::Uncertain(e),
+        },
+        Err(_) => Approval::Uncertain("未收到完整开发主机授权结果。"),
+    }
+}
+pub fn register(ip: Ipv4Addr, key_line: &str) -> Result<Approval, &'static str> {
     if !ip.is_private() {
         return Err(super::headset::INVALID);
     }
-    let _guard = HTTP
-        .write()
-        .map_err(|_| "正在等待头显授权，请稍后重试。")?;
+    let _guard = HTTP.write().map_err(|_| "正在等待头显授权，请稍后重试。")?;
     let deadline = Instant::now() + Duration::from_secs(50);
     let mut s = TcpStream::connect_timeout(&(ip, 32000).into(), Duration::from_secs(4))
         .map_err(|_| "无法连接开发主机服务，请确认头显已开启开发者模式。")?;
     let _ = s.set_write_timeout(Some(Duration::from_secs(4)));
-    write!(
+    if write!(
         s,
         "POST /register HTTP/1.1\r\nHost: {ip}:32000\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{key_line}",
         key_line.len()
-    )
-    .map_err(|_| "无法连接开发主机服务，请确认头显已开启开发者模式。")?;
-    let _ = s.flush();
-    let (code, body) = read_http(s, deadline, 65536).map_err(|e| {
-        if e.kind() == io::ErrorKind::TimedOut {
-            "头显确认超时，请重新发起操作。"
-        } else {
-            "未收到完整开发主机授权结果。"
-        }
-    })?;
-    classify_register(code, &body)
+    ).is_err() {return Ok(Approval::Uncertain("未收到完整开发主机授权结果。"));}
+    Ok(approval(read_http(s, deadline, 65536)))
 }
 
 fn mdns_query() -> Vec<u8> {
@@ -433,15 +451,21 @@ mod tests {
     fn register_response_classification() {
         assert_eq!(classify_register(200, b"Registered\n"), Ok(()));
         assert!(classify_register(200, b"Registered").is_err());
-        assert!(classify_register(403, br#"{"error":"timeout - Steam did not respond"}"#)
-            .unwrap_err()
-            .contains("超时"));
-        assert!(classify_register(403, br#"{"error":"not in pairing mode"}"#)
-            .unwrap_err()
-            .contains("配对新主机"));
-        assert!(classify_register(403, br#"{"error":"Steam is not running"}"#)
-            .unwrap_err()
-            .contains("Steam"));
+        assert!(
+            classify_register(403, br#"{"error":"timeout - Steam did not respond"}"#)
+                .unwrap_err()
+                .contains("超时")
+        );
+        assert!(
+            classify_register(403, br#"{"error":"not in pairing mode"}"#)
+                .unwrap_err()
+                .contains("配对新主机")
+        );
+        assert!(
+            classify_register(403, br#"{"error":"Steam is not running"}"#)
+                .unwrap_err()
+                .contains("Steam")
+        );
         assert!(classify_register(500, b"install-ssh-key: fail").is_err());
     }
     #[test]
@@ -456,4 +480,75 @@ mod tests {
         q.pop();
         assert!(!has_devkit_ptr(&q));
     }
+}
+
+// The Devkit pin is public. Never copy the SSH password into this store.
+pub fn pin_path(root: &std::path::Path, ip: Ipv4Addr) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    root.join(format!("devkit-{:x}.pin", Sha256::digest(ip.octets())))
+}
+pub fn pinned(path: &std::path::Path, saved: Option<String>) -> io::Result<Option<String>> {
+    let data = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(saved),
+        Ok(m) if m.is_file() && m.len() < 128 => std::fs::read_to_string(path)?,
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    if !data.starts_with("SHA256:") || saved.is_some_and(|s| s != data) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(data))
+}
+pub fn remember(path: &std::path::Path, fp: &str) -> io::Result<()> {
+    if let Some(old) = pinned(path, None)? {
+        return if old == fp {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
+        };
+    }
+    std::fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let mut f = std::fs::File::create_new(path)?;
+    f.write_all(fp.as_bytes())?;
+    f.sync_all()
+}
+#[test]
+fn approval_is_explicit() {
+    assert_eq!(
+        approval(Ok((200, b"Registered\n".to_vec()))),
+        Approval::Approved
+    );
+    assert!(matches!(
+        approval(Ok((403, br#"{"error":"denied"}"#.to_vec()))),
+        Approval::Declined(_)
+    ));
+    assert!(matches!(
+        approval(Ok((403, br#"{"error":"timeout"}"#.to_vec()))),
+        Approval::Uncertain(_)
+    ));
+    for code in [200, 403, 500] {
+        assert!(matches!(
+            approval(Ok((code, vec![]))),
+            Approval::Uncertain(_)
+        ))
+    }
+    for kind in [
+        io::ErrorKind::UnexpectedEof,
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::ConnectionReset,
+    ] {
+        assert!(matches!(approval(Err(kind.into())), Approval::Uncertain(_)));
+    }
+}
+#[test]
+fn pins_reuse_saved_identity_and_fail_closed() {
+    let addr = Ipv4Addr::LOCALHOST;
+    let root = std::env::temp_dir().join(format!("pin-{}", std::process::id()));
+    let path = pin_path(&root, addr);
+    let fp = "SHA256:mock";
+    assert_eq!(pinned(&path, Some(fp.into())).unwrap().as_deref(), Some(fp));
+    remember(&path, fp).unwrap();
+    assert_eq!(pinned(&path, None).unwrap().as_deref(), Some(fp));
+    assert!(remember(&path, "SHA256:other").is_err());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
