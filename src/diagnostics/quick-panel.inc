@@ -29,8 +29,13 @@ if(!onlyMeters){
     if(notifying)guide::banner(cr,localized(message),guide::problem(localized(message)),877);
     else if(waitingReferences)guide::banner(cr,tr(cj("保持调校程序运行即可。可在电脑端点「查询版本」查看最新重试结果。","アプリを起動したままにしてください。PC の「版を確認」で再試行結果を表示できます。"),"Keep this app running. Use Check version on the PC to see the latest retry."),false,877);
     else guide::banner(cr,!curlMode?tr(cj("正在使用原生手骨。进入精细调节可开启电容映射。","標準の手を使用中です。詳細設定で静電容量モードを選べます。"),"Native skeleton. Choose a capacitive mode in Fine tuning."):!readyCurl?tr(cj("等待手骨映射就绪。可先检查手柄和补偿开关。","入力待ちです。コントローラーと補正の状態を確認してください。"),"Waiting for mapping. Check both controllers and correction."):(curlMode&16)?tr(cj("四指取自原生手骨，拇指独立。关闭可恢复之前的输入。","4 指は標準の曲げ量を使用します。親指は独立しています。"),"Four fingers use native curl. Thumb unchanged. Turn off to compare."):actualMode==13?tr(cj("五指纯电容 · 无名指稍靠上，小指稍靠下。仍有跟动？点下方分指校准。","全指が静電容量モードです。薬指は上、小指は下に。連動する場合は下の調整へ。"),"All capacitive · Ring higher, pinky lower. Still moving together? Calibrate below."):tr(cj("检查绿条是否跟随。点下方分指校准可开启五指纯电容。","緑のバーを確認してください。下の調整から全指を静電容量モードにできます。"),"Check the green bars. Enable all fingers under Calibrate ring & pinky."),false,877);
+    if(exitMenu.until){
+        guide::action(cr,buttons,panel::background,455,970,350,63,backgroundText+suffix,1);
+        guide::action(cr,buttons,panel::quit,824,970,350,63,quitText+suffix,2);
+    }else{
+        guide::action(cr,buttons,panel::ask,910,970,264,63,quitText);
+        guide::action(cr,buttons,702,455,970,436,63,tr(cj("分指校准  ·  无名指与小指","薬指と小指の連動を調整"),"Calibrate ring & pinky"));
+    }
     guide::action(cr,buttons,105,26,970,410,63,autoLaunch?tr(cj("随 SteamVR 启动 · 已开","SteamVR と同時に起動 · オン"),"Auto-start · On"):tr(cj("随 SteamVR 启动 · 已关","SteamVR と同時に起動 · オフ"),"Auto-start · Off"),autoLaunch?2:0);
-    guide::action(cr,buttons,102,910,970,264,63,exitArmed?tr(cj("确认退出","終了を確定"),"Confirm quit"):tr(cj("退出应用","アプリを終了"),"Quit app"),exitArmed?2:0);
-    guide::action(cr,buttons,702,455,970,436,63,tr(cj("分指校准  ·  无名指与小指","薬指と小指の連動を調整"),"Calibrate ring & pinky"));
 }
 guide::meters(cr,chinese,live);

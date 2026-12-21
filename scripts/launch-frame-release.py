@@ -11,6 +11,7 @@ import pwd
 import os
 import re
 import sys
+import stat
 
 sys.dont_write_bytecode = True
 FRAME_FINGER_PROJECT = 'WhitefoxQAQ/frame-finger-tuning'
@@ -58,8 +59,32 @@ with (state / 'settings-ui/session.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         req = state / 'settings-ui/show-panel.req'
-        if not req.is_symlink():
-            req.touch(exist_ok=True)
+        def wake_log(status):
+            print('panel launcher ' + status, file=sys.stderr, flush=True)
+            try:
+                flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(req.with_name('panel-wake.log'), flags, 0o600), 'a') as out:
+                    info = os.fstat(out.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                        return
+                    if info.st_size > 65536:
+                        out.truncate(0)
+                    print('panel launcher ' + status, file=out)
+            except OSError:
+                pass
+
+        # Coalesce launches without touching an existing file or following a link.
+        try:
+            os.close(os.open(req, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+            wake_log('queued')
+        except FileExistsError:
+            if req.is_symlink() or not req.is_file():
+                wake_log('invalid')
+                parser.error('Invalid panel wake request')
+            wake_log('coalesced')
+        except OSError as error:
+            wake_log(f'failed code={error.errno}')
+            raise SystemExit(1)
         raise SystemExit(0)
     spec = importlib.util.spec_from_file_location('frame_session', release / 'frame-standalone-session.py')
     session = importlib.util.module_from_spec(spec)

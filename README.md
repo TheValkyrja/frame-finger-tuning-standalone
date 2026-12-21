@@ -64,6 +64,8 @@ The headset filters each mapped finger and thumb position before generating the 
 
 ## Calibrate in the headset
 
+On Quick setup or Fine tuning, select **Quit app** and choose **Background** within five seconds to hide the panel and its icon while tracking continues. To return, launch the app again. Confirming **Quit app** stops tracking.
+
 | Step | What to do |
 | --- | --- |
 | Open hand | Release the triggers and lift both thumbs. Prepare for 3 seconds, then hold still for 1.5 seconds. Retry measures only missed fingers on the same page. |
