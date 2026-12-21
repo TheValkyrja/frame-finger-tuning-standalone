@@ -71,9 +71,8 @@ pub extern "C" fn framecurl_bumper_ticket(handle: u64) -> u64 {
     let Some(slot) = BUMPER_CLICK.get((handle >> 32) as usize) else {
         return 0;
     };
-    let generation = slot.state.load(Acquire) & !1;
     if handle != 0 && slot.handle.load(Acquire) == handle {
-        generation
+        slot.state.load(Acquire) & !1
     } else {
         0
     }

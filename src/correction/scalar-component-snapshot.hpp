@@ -24,9 +24,13 @@ struct Snapshot {
     bool valid=false;
     std::vector<ComponentDescription> components,optionalBooleans;
 };
-// No production type until the runtime node type, 005 ABI and both hands'
-// press/release behavior have been verified together. Tests use a synthetic type.
-#if defined(FRAME_CURL) && defined(FRAME_VERIFIED_BUMPER_TYPE)
+// Verified against Steam Frame vrserver (UpdateBooleanComponent checks node+72 == 1,
+// CreateBooleanComponent writes the same path/length header; driver_cv.so registers
+// /input/bumper/click on both hands). Tests may override this with a synthetic type.
+#ifdef FRAME_CURL
+#ifndef FRAME_VERIFIED_BUMPER_TYPE
+#define FRAME_VERIFIED_BUMPER_TYPE 1
+#endif
 inline constexpr uint32_t kBooleanType=FRAME_VERIFIED_BUMPER_TYPE;
 static_assert(kBooleanType!=2);
 #endif
@@ -67,7 +71,7 @@ Snapshot snapshotOnce(Reader& reader,uint64_t backend,uint32_t device){
         auto owner=deviceFromComponent(key);
         if(!owner||*owner!=device||key<=branch.low||key>=branch.high)return {};
         pending.push_back({right,key,branch.high});pending.push_back({left,branch.low,key});
-#if defined(FRAME_CURL) && defined(FRAME_VERIFIED_BUMPER_TYPE)
+#ifdef FRAME_CURL
         if(type==kBooleanType){
             constexpr char click[]="/input/bumper/click";
             uint64_t length=0,text=0;

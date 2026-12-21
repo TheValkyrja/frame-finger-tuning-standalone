@@ -268,7 +268,7 @@ public:
         const auto result=transaction->install([&](bool writable){return protect(writable);});
         attached=result==frame_scalar::SlotResult::Changed;
         if(!attached){stop(result==frame_scalar::SlotResult::ProtectionFailure);return false;}
-#if defined(FRAME_CURL) && defined(FRAME_VERIFIED_BUMPER_TYPE)
+#ifdef FRAME_CURL
         if(!attachBool(table,boolEntry)){
             log("FrameCompat: bumper click unavailable");
             if(restartRequired_){stop();return false;}
