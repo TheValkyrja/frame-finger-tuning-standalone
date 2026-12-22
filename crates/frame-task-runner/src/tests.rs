@@ -655,27 +655,22 @@ fn migration() {
             profile += &format!("{} {} 1 manual 0.5\n", i / 4, i % 4);
         }
         for n in CALIBRATION_FILES {
-            write(
-                &state.join(n),
-                if *n == "preferences.txt" {
-                    profile.as_bytes()
-                } else {
-                    b"25"
-                },
-            )
-            .unwrap();
+            let val: &[u8] = match *n {
+                "preferences.txt" => profile.as_bytes(),
+                "spread-mode.txt" | "spread-deadzone.txt" => b"1",
+                _ => b"25",
+            };
+            write(&state.join(n), val).unwrap();
         }
         save(&state.join("pc-disabled.json"), &json!({"mode":13})).unwrap();
         f.install(2, false).unwrap();
         for n in CALIBRATION_FILES {
-            assert!(
-                fs::read(state.join(n)).unwrap()
-                    == if *n == "preferences.txt" {
-                        profile.as_bytes()
-                    } else {
-                        b"25"
-                    }
-            );
+            let expected: &[u8] = match *n {
+                "preferences.txt" => profile.as_bytes(),
+                "spread-mode.txt" | "spread-deadzone.txt" => b"1",
+                _ => b"25",
+            };
+            assert_eq!(fs::read(state.join(n)).unwrap(), expected);
         }
         assert_eq!(r.ops.panel_expected.get(), Some(false));
         assert!(r.disabled() && fs::read(state.join("curl-mode.txt")).unwrap() == b"0\n");

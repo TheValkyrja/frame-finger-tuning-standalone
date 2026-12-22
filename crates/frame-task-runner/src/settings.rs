@@ -84,6 +84,8 @@ fn good(n: &str, b: &[u8]) -> bool {
                 && s.trim().parse::<u8>().is_ok_and(|x| x <= 100)
                 && (s.trim().len() <= 2 || s.trim() == "100")
         }
+        "spread-mode.txt" => matches!(s.trim(), "0" | "1" | "2"),
+        "spread-deadzone.txt" => matches!(s.trim(), "0" | "1"),
         _ => true,
     }
 }

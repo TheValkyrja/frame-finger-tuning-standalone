@@ -4,15 +4,15 @@
 
 [下载最新版本](https://github.com/TheValkyrja/frame-finger-tuning-standalone/releases) · [上游项目 WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning)
 
-通过 Steam Frame 原装手柄的电容信号控制十指连续弯曲与四指开合。你可以在头显内完成校准并用于一体机游戏，也可以通过 Steam Link 将手骨实时同步到支持骨骼输入的 PCVR 游戏。
+通过 Steam Frame 原装手柄的电容信号控制十指连续弯曲与握持自适应开合。你可以在头显内完成校准并用于一体机游戏，也可以通过 Steam Link 将手骨实时同步到支持骨骼输入的 PCVR 游戏。
 
-本项目 Fork 自 [WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning)（已同步上游 **v1.0.0** 追踪算法与校准面板），最早源自 [wassan0330/frame-finger-correction](https://github.com/wassan0330/frame-finger-correction) 与 [SgZincanya/frame-finger-tuning](https://github.com/SgZincanya/frame-finger-tuning)。社区独立维护，与 Valve 无隶属关系。Windows 程序未做商业代码签名。
+本项目 Fork 自 [WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning)（已同步上游 **v1.1.0** 追踪算法、VR 校准面板隐藏/唤回与输入诊断），最早源自 [wassan0330/frame-finger-correction](https://github.com/wassan0330/frame-finger-correction) 与 [SgZincanya/frame-finger-tuning](https://github.com/SgZincanya/frame-finger-tuning)。社区独立维护，与 Valve 无隶属关系。Windows 程序未做商业代码签名。
 
 ---
 
 ## 与原上游仓库的区别
 
-本仓库在完整保留上游 v1.0.0 十指电容算法与 VR 仪表板校准台的基础上，面向**头显端自治管理与离线验签交付**重构了管理架构与 PC 接收端：
+本仓库在完整保留上游 v1.1.0 十指电容算法与 VR 仪表板校准台的基础上，面向**头显端自治管理与离线验签交付**重构了管理架构与 PC 接收端：
 
 | 对比项 | 上游仓库（`WhitefoxQAQ/frame-finger-tuning`） | 本仓库（Standalone 分支） |
 | --- | --- | --- |
@@ -20,7 +20,7 @@
 | **包格式与升级事务** | 直接安装头显驱动包 | 采用 **Ed25519 离线签名分层包** 与事务引擎（`frame-task-runner`），支持代际原子切换、失败自动回滚、一键回退上一版及驱动未变时的免重启无感热更新 |
 | **头显内在线更新** | 需借助 PC 端推送更新 | 2D 管理台内置纯 Rust TLS 1.3 更新检查与验签升级流程 |
 | **串流中继与 PC 接收端** | Python 头显同步服务 + `FrameCurlAuto.exe` | 头显端改用纯 Rust `frame-tuning-relay.service`；PC 端采用精简驱动 `driver_framecurl_link.dll` + Windows Job Object 托管边车 `framecurl-link-daemon.exe` |
-| **十指算法与 VR 校准台** | v1.0.0（四指开合、肩键/扳机食指、拇指末节、平滑） | **与上游 v1.0.0 保持同步** |
+| **十指算法与 VR 校准台** | v1.1.0（握持自适应开合、自动原生回退、隐藏/唤回面板等） | **与上游 v1.1.0 保持同步** |
 
 ---
 
@@ -56,12 +56,12 @@ sh install-frame-standalone.sh ./FrameFingerTuning-ARM64.tar.gz
 
 ### 1. 2D 管理台（`Frame 指尖调校`）
 - **入口**：在头显桌面或应用列表中打开 **「Frame 指尖调校」**。
-- **用途**：查看本地驱动与 PC 串流同步状态、在线检查并验签升级、暂停/恢复 PC 同步、取消已配对电脑、展开「更多维护」执行启用/禁用/修复/回退上一版/卸载，以及点击 **「打开 VR 十指校准」** 快速拉起校准面板。
+- **用途**：查看本地驱动与 PC 串流同步状态、在线检查并验签升级、暂停/恢复 PC 同步、取消已配对电脑、展开「更多维护」执行启用/禁用/修复/回退上一版/卸载，以及点击 **「打开 VR 十指校准」** 快速拉起或唤回校准面板。
 
 ### 2. VR 十指校准台（SteamVR 仪表板插件）
 - **入口**：
   - 在头显里按手柄菜单键呼出 **SteamVR 仪表板**，点击底栏的 **「Frame 指尖调校」** 图标；
-  - 或在 2D 管理台首页点击 **「打开 VR 十指校准」**。
+  - 或在 2D 管理台首页点击 **「打开 VR 十指校准」**（若之前已隐藏面板在后台运行，再次启动会自动唤回面板）。
 - **校准步骤**：
 
 | 步骤 | 操作 |
@@ -73,20 +73,20 @@ sh install-frame-standalone.sh ./FrameFingerTuning-ARM64.tar.gz
 
 ---
 
-## 手指追踪能力（同步上游 v1.0.0）
+## 手指追踪能力（同步上游 v1.1.0）
 
-- **四指开合**：食指移向肩键时四指逐渐张开，移向扳机时逐渐并拢。开合仅由两处电容相对强度控制，不受食指弯曲量、死区与满触影响。底部 **「手指开合」** 默认 `50%`，调至 `0%` 可关闭。
-- **食指弯曲**：肩键与扳机双区均可识别食指弯曲，默认预留 `20%` 死区便于轻触先控制开合再弯曲（可在「精细调节」中调整）。
-- **拇指三分区与末节**：轻贴拇指托 / 摇杆 / 按键区控制弯曲与侧移（悬空伸直并保持横向位置）；轻贴 Steam 键加深拇指末节弯曲，移向左手 View 键或右手菜单键逐渐伸直。
-- **手指平滑**：底部 **「手指平滑」** 同时作用于十指弯曲、四指开合与拇指末节（`0%` 直出，默认 `40%`，`100%` 最平滑），蓝条与校准采样保持原始输入。
-- **四指原生输入**：可在「快速校准」或「精细调节」中切换为由 SteamVR 原生关节旋转估算四指弯曲，拇指保持电容输入，校准与平滑继续生效。
+- **握持自适应开合**：食指移向肩键张开、移向扳机并拢；开合范围可选 **全指**、**四指（不含拇指）** 或 **仅食指**。握得越紧开合幅度越小（半握保留约 91%，握紧保留约 13%），并可单独启用食指死区。默认 `50%`，调至 `0%` 可关闭。
+- **四指自动原生回退**：食指、中指、无名指、小指优先使用电容，缺少样本的手指自动改用 SteamVR 原生弯曲量，拇指保持三分区电容与末节追踪。
+- **食指双区弯曲与拇指末节**：肩键与扳机均可识别食指弯曲（默认 20% 死区）；轻贴 Steam 键加深拇指末节弯曲，移向左手 View 键或右手菜单键逐渐伸直。
+- **手指平滑**：底部 **「手指平滑」** 同时作用于十指弯曲、开合与拇指末节（`0%` 直出，默认 `40%`，`100%` 最平滑），蓝条与校准采样保持原始输入。
+- **隐藏面板后台保活**：在 VR 校准面板内可选择隐藏面板并继续保持手骨映射运行，再次启动校准入口即可唤回界面。
 
 ---
 
 ## 兼容性、回退与隐私
 
 - 程序不硬性锁定 SteamVR 或头显系统版本号，直接检测可用 OpenVR 接口与手柄实时输入；如遇串流中触发更新，默认中止以避免打断正在游玩的游戏。
-- PC 端配对信息受本机 Windows DPAPI 保护；解除本机配对不会影响头显端已保存的个人校准（`preferences.txt`、`thumb-calibration.txt`、`thumb-space.txt`、`finger-separation.txt`、`smoothing.txt`、`spread.txt` 等）。
+- PC 端配对信息受本机 Windows DPAPI 保护；解除本机配对不会影响头显端已保存的个人校准（`preferences.txt`、`thumb-calibration.txt`、`thumb-space.txt`、`finger-separation.txt`、`smoothing.txt`、`spread.txt`、`spread-mode.txt`、`spread-deadzone.txt` 等）。
 - 头显端升级失败会自动回滚到升级前状态；需要人工回退时可在 2D 管理台「更多维护 → 回退上一版」一键切回上一代。
 
 ---
@@ -100,8 +100,8 @@ sh install-frame-standalone.sh ./FrameFingerTuning-ARM64.tar.gz
   python3 scripts/package-standalone-bundle.py pack \
     --driver ./driver \
     --manager ./manager \
-    --release-ver 2.0.0 \
-    --release-seq 1 \
+    --release-ver 2.2.0 \
+    --release-seq 6 \
     --key-id release-2026-primary \
     --sign-key /path/to/release-primary.pem \
     --output ./FrameFingerTuning-ARM64.tar.gz

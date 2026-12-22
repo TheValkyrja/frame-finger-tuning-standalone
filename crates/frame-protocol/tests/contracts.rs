@@ -207,8 +207,10 @@ fn task_names_and_generation() {
     )
     .unwrap();
     assert!(state.first_install);
-    assert_eq!(CALIBRATION_FILES.len(), 8);
+    assert_eq!(CALIBRATION_FILES.len(), 10);
     assert!(CALIBRATION_FILES.contains(&"spread.txt"));
+    assert!(CALIBRATION_FILES.contains(&"spread-mode.txt"));
+    assert!(CALIBRATION_FILES.contains(&"spread-deadzone.txt"));
     assert!(CALIBRATION_PROJECTS.contains(&PROJECT));
 }
 #[test]

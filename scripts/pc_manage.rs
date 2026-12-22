@@ -109,8 +109,11 @@ const ERROR: &str = "电脑驱动更新失败。请退出游戏并检查 SteamVR
 const SYNC: &str = "电脑自动同步注册失败，请检查 SteamVR 配置及文件权限。";
 const NO_PC: &str = "未能读取 SteamVR 安装路径或配置，请确认电脑已安装并初始化 SteamVR。";
 pub fn run(remove: bool, tx: &Sender<Event>) -> Result<&'static str, &'static str> {
-    if !remove && PC_PAYLOAD.is_none() {
-        return Err(NO_PAYLOAD);
+    if !remove {
+        if PC_PAYLOAD.is_none() {
+            return Err(NO_PAYLOAD);
+        }
+        driver_info::pc(tx);
     }
     let root = pc_dir().map_err(|_| NO_PC)?;
     reg().map_err(|_| NO_PC)?;

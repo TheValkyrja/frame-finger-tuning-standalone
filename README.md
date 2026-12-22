@@ -4,15 +4,15 @@
 
 [Download Latest Release](https://github.com/TheValkyrja/frame-finger-tuning-standalone/releases) · [Upstream WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning)
 
-Continuous ten-finger curl and four-finger spread from the Steam Frame controller's capacitive sensors. Calibrate directly on the headset for standalone titles, or stream hand skeletons over Steam Link to PCVR games that support skeletal input.
+Continuous ten-finger curl and grip-sensitive finger spread from the Steam Frame controller's capacitive sensors. Calibrate directly on the headset for standalone titles, or stream hand skeletons over Steam Link to PCVR games that support skeletal input.
 
-Forked from [WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning) (synced with upstream **v1.0.0** tracking and calibration panel), originally based on [wassan0330/frame-finger-correction](https://github.com/wassan0330/frame-finger-correction) and [SgZincanya/frame-finger-tuning](https://github.com/SgZincanya/frame-finger-tuning). Independent community fork, not affiliated with Valve. Windows executables are unsigned.
+Forked from [WhitefoxQAQ/frame-finger-tuning](https://github.com/WhitefoxQAQ/frame-finger-tuning) (synced with upstream **v1.1.0** tracking, VR panel hide/re-summon, and diagnostics), originally based on [wassan0330/frame-finger-correction](https://github.com/wassan0330/frame-finger-correction) and [SgZincanya/frame-finger-tuning](https://github.com/SgZincanya/frame-finger-tuning). Independent community fork, not affiliated with Valve. Windows executables are unsigned.
 
 ---
 
 ## Differences from Upstream
 
-This fork keeps the upstream v1.0.0 finger tracking engine and VR dashboard calibration panel intact, while re-architecting headset lifecycle management, offline-signed delivery, and the PC receiver:
+This fork keeps the upstream v1.1.0 finger tracking engine and VR dashboard calibration panel intact, while re-architecting headset lifecycle management, offline-signed delivery, and the PC receiver:
 
 | Area | Upstream (`WhitefoxQAQ/frame-finger-tuning`) | This Fork (Standalone) |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ This fork keeps the upstream v1.0.0 finger tracking engine and VR dashboard cali
 | **Bundle & Transactions** | Direct headset driver installation | **Ed25519 offline-signed layered bundles** with transactional `frame-task-runner` (atomic generation switch, automatic rollback on failure, one-click rollback, and no-restart hot upgrades when the driver layer is unchanged) |
 | **In-Headset Online Updates** | Managed from the PC tool | Built-in pure-Rust TLS 1.3 update checker & signature-verified upgrader inside `frame-app` |
 | **Relay & PC Receiver** | Python headset sync service + `FrameCurlAuto.exe` | Pure-Rust `frame-tuning-relay.service` on headset; minimal `driver_framecurl_link.dll` + Windows Job Object managed `framecurl-link-daemon.exe` on PC |
-| **Finger Tracking & VR Calibration** | v1.0.0 (finger spread, bumper/trigger index curl, thumb tip, smoothing) | **Synced with upstream v1.0.0** |
+| **Finger Tracking & VR Calibration** | v1.1.0 (grip-sensitive spread, auto native fallback, panel hide/wake) | **Synced with upstream v1.1.0** |
 
 ---
 
@@ -54,12 +54,12 @@ After installation, the headset provides two complementary interfaces:
 
 ### 1. 2D Management Console (`Frame 指尖调校` / `Frame Finger Tuning`)
 - **Where to open**: Launch from the SteamOS desktop or application menu on the headset.
-- **What it does**: Inspect local driver & PC sync status, check and install signed online updates, pause/resume PC sync, unpair a PC, open **More Maintenance** (enable/disable, repair, rollback, uninstall, offline bundle install), and launch the VR calibration overlay with one click.
+- **What it does**: Inspect local driver & PC sync status, check and install signed online updates, pause/resume PC sync, unpair a PC, open **More Maintenance** (enable/disable, repair, rollback, uninstall, offline bundle install), and launch or re-summon the VR calibration overlay with one click.
 
 ### 2. VR Ten-Finger Calibration Overlay (SteamVR Dashboard)
 - **Where to open**:
   - Open the **SteamVR Dashboard** inside VR and select the **Frame Finger Tuning** icon on the bottom bar;
-  - Or click **Open VR Ten-Finger Calibration** inside the 2D management console.
+  - Or click **Open VR Ten-Finger Calibration** inside the 2D management console (also brings the panel back if previously hidden in the background).
 - **Calibration workflow**:
 
 | Step | Action |
@@ -71,20 +71,20 @@ After installation, the headset provides two complementary interfaces:
 
 ---
 
-## Finger Tracking Features (Synced with Upstream v1.0.0)
+## Finger Tracking Features (Synced with Upstream v1.1.0)
 
-- **Finger spread**: Move your index finger toward the bumper to spread four fingers apart, or toward the trigger to close them. Controlled purely by the relative capacitive ratio (independent of index curl/deadzone/full-touch). Defaults to `50%`; set to `0%` to disable.
-- **Index curl**: Detected on both bumper and trigger, with a default `20%` deadzone so light touch controls spread before bending.
-- **Thumb zones & tip**: Rest on thumb rest, stick, or button area for curl and lateral position (lifting straightens while retaining lateral position); rest on Steam button to curl the thumb tip further, or move toward View (left) / Menu (right) to straighten.
+- **Grip-sensitive finger spread**: Choose **All fingers**, **Four fingers** (excluding thumb), or **Index only**. Spread narrows smoothly as you grip (retaining ~91% at half grip, ~13% at full grip) and can optionally apply the index deadzone separately. Defaults to `50%`; set to `0%` to disable.
+- **Automatic per-finger fallback**: Each of the four fingers uses capacitive input when available and falls back automatically to SteamVR native curl when a sample is missing. Thumb tracking remains capacitive three-zone + tip.
+- **Index dual-zone curl & thumb tip**: Both bumper and trigger detect index curl (default 20% deadzone); rest on Steam button to curl the thumb tip further, or move toward View (left) / Menu (right) to straighten.
 - **Finger smoothing**: Applies One Euro smoothing to curl, finger spread, and thumb tip (`0%` raw, `40%` default, `100%` strongest). Blue bars always show raw readings.
-- **Native four-finger input**: Optional toggle to drive index/middle/ring/pinky from SteamVR native joint rotation while keeping capacitive thumb tracking, calibration, and smoothing.
+- **Background panel hiding**: Hide the VR calibration overlay while keeping tracking active; launching the app again re-summons the panel.
 
 ---
 
 ## Compatibility, Recovery & Privacy
 
 - Does not hardcode SteamVR or SteamOS version checks; checks live OpenVR interfaces and controller input directly. Active Steam Link streaming is protected from accidental mid-game interruption.
-- PC pairing credentials are stored with Windows DPAPI. Unpairing on PC preserves headset calibration (`preferences.txt`, `thumb-calibration.txt`, `thumb-space.txt`, `finger-separation.txt`, `smoothing.txt`, `spread.txt`, etc.).
+- PC pairing credentials are stored with Windows DPAPI. Unpairing on PC preserves headset calibration (`preferences.txt`, `thumb-calibration.txt`, `thumb-space.txt`, `finger-separation.txt`, `smoothing.txt`, `spread.txt`, `spread-mode.txt`, `spread-deadzone.txt`, etc.).
 - Failed headset upgrades roll back automatically; manual one-click rollback to the previous generation is available in the 2D console under **More Maintenance**.
 
 ---
